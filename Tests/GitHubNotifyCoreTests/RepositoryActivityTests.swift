@@ -696,6 +696,43 @@ final class RepositoryActivityTests: XCTestCase {
         XCTAssertEqual(state.unreadEvents, [unread])
     }
 
+    // The app was closed across the upgrade, and GitHub updated runs that were already reported.
+    // Saved state from before the upgrade has no seen entries, and the run listing has no completion
+    // time. Run 302 is still unread, so its row shows it was delivered and it is recorded silently.
+    // Run 300 was dismissed and left no trace. It looks the same as 301, which started before the
+    // checkpoint and failed while the app was closed. So both alert once (known limitation).
+    func testRunsUpdatedWhileClosedAcrossUpgradeAlertOnceUnlessStillUnread() throws {
+        let unread = workflowFailureToast(302)
+        var state = try legacyWorkflowState(startedAt: start.addingTimeInterval(-30 * Self.day), checkedAt: start, unread: [unread])
+        let closedUntil = 3 * Self.day
+        let runs = try [
+            // Reported and dismissed before the upgrade, then updated by GitHub while the app was closed.
+            workflowRun(300, after: closedUntil - 60, startedAfter: -Self.day - 300),
+            // Started before the checkpoint and failed while the app was closed.
+            workflowRun(301, after: closedUntil - 60, startedAfter: -Self.day - 300),
+            // Reported before the upgrade and still unread, then updated by GitHub while the app was closed.
+            workflowRun(302, after: closedUntil - 60, startedAfter: -Self.day - 300),
+        ]
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: runs, after: closedUntil), settings: Settings()).map(\.id),
+                       ["workflow-failure-300-1", "workflow-failure-301-1"])
+        XCTAssertEqual(state.unreadEvents.map(\.id), ["workflow-failure-302-1", "workflow-failure-300-1", "workflow-failure-301-1"])
+
+        // An unread row covers only its own attempt: a failed rerun of 302 still alerts and replaces the row.
+        let rerun = try workflowRun(302, attempt: 2, after: closedUntil + 100, startedAfter: closedUntil + 30)
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: [rerun], after: closedUntil + 120), settings: Settings()).map(\.id),
+                       ["workflow-failure-302-2"])
+        XCTAssertEqual(state.unreadEvents.map(\.id), ["workflow-failure-302-2", "workflow-failure-300-1", "workflow-failure-301-1"])
+
+        // Only once: all attempts are recorded, so further updates stay quiet after reload and dismissal.
+        state = try reloaded(state)
+        state.dismiss(Set(state.unreadEvents.map(\.id)))
+        let updatedAgain = try [300, 301, 302].map {
+            try workflowRun($0, after: closedUntil + Self.day, startedAfter: -Self.day - 300)
+        }
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: updatedAgain, after: closedUntil + Self.day + 60), settings: Settings()).isEmpty)
+        XCTAssertTrue(state.unreadEvents.isEmpty)
+    }
+
     func testUpgradeStillAlertsLateFailuresAndRerunsOfRecordedAttempts() throws {
         var state = try legacyWorkflowState(startedAt: start.addingTimeInterval(-30 * Self.day), checkedAt: start)
         let runs = try [

@@ -357,6 +357,10 @@ public struct RepositoryActivityState: Codable, Sendable {
         if settings.notifyWorkflowFailures {
             if var state = workflowFailureState {
                 let oldestStart = snapshot.checkedAt.addingTimeInterval(-Self.workflowAttemptLifetime)
+                // An unread row means the attempt was already delivered, and an attempt cannot fail twice.
+                // This covers activity saved before attempts were retained, when GitHub updated the run
+                // while the app was closed. Unread rows keep the latest attempt, which is the one GitHub lists.
+                let delivered = Set(unreadEvents.map(\.id))
                 for run in snapshot.workflowRuns.sorted(by: { $0.id < $1.id }) where run.runStartedAt >= oldestStart {
                     let name = run.repository.fullName
                     let key = "\(run.id)-\(run.runAttempt)"
@@ -364,10 +368,11 @@ public struct RepositoryActivityState: Codable, Sendable {
                           run.id > 0, run.runAttempt > 0, snapshot.account.owns(name),
                           state.seen[key] == nil else { continue }
                     // Seen entries store the attempt start, not updated_at, so later rewrites cannot shorten retention.
-                    guard state.accepts(key, createdAt: run.updatedAt) else {
+                    guard state.accepts(key, createdAt: run.updatedAt), !delivered.contains("workflow-failure-\(key)") else {
                         // updated_at is never earlier than the attempt's completion. An attempt rejected for
                         // its time finished before the checkpoint overlap or before alerts were enabled, so it
-                        // was already delivered or predates alerts. Record it so a later rewrite cannot replay it.
+                        // was already delivered or predates alerts. An unread attempt was already delivered.
+                        // Record either kind so a later rewrite cannot replay it.
                         state.seen[key] = run.runStartedAt
                         continue
                     }
