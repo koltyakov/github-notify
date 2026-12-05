@@ -89,11 +89,14 @@ public struct RepositoryWorkflowRun: Decodable, Sendable {
     public let status: String
     public let conclusion: String?
     public let updatedAt: Date
+    // Start of the current attempt. Reruns reset this but keep created_at and the run ID.
+    public let runStartedAt: Date
     public let repository: GitHubNotification.Repository
 
     private enum CodingKeys: String, CodingKey {
         case id, name, status, conclusion, repository
         case headBranch = "head_branch", runNumber = "run_number", runAttempt = "run_attempt", updatedAt = "updated_at"
+        case runStartedAt = "run_started_at", createdAt = "created_at"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -106,6 +109,9 @@ public struct RepositoryWorkflowRun: Decodable, Sendable {
         status = try values.decode(String.self, forKey: .status)
         conclusion = try values.decodeIfPresent(String.self, forKey: .conclusion)
         updatedAt = try values.decode(Date.self, forKey: .updatedAt)
+        // Older APIs may omit run_started_at. created_at is the first attempt's start.
+        runStartedAt = try values.decodeIfPresent(Date.self, forKey: .runStartedAt)
+            ?? values.decodeIfPresent(Date.self, forKey: .createdAt) ?? updatedAt
         repository = try values.decode(GitHubNotification.Repository.self, forKey: .repository)
     }
 }
@@ -183,11 +189,19 @@ public struct RepositoryActivityState: Codable, Sendable {
             createdAt >= startedAt && createdAt >= checkedAt.addingTimeInterval(-120) && seen[id] == nil
         }
 
-        mutating func finish(at date: Date) {
-            seen = seen.filter { $0.value >= date.addingTimeInterval(-120) }
+        mutating func finish(at date: Date, retaining retention: TimeInterval = 120) {
+            seen = seen.filter { $0.value >= date.addingTimeInterval(-retention) }
             checkedAt = date
         }
     }
+
+    // GitHub rewrites a run's updated_at during housekeeping, such as log and artifact
+    // expiry, months after the run failed. Update time alone would replay those failures.
+    // GitHub cancels any workflow run after 35 days, including queueing and approval waits,
+    // and each rerun attempt gets a fresh run_started_at. So an attempt that started more
+    // than 35 days ago can no longer fail. One extra day covers clock skew and delayed
+    // checks. Delivered attempts stay deduplicated for the same window.
+    public static let workflowAttemptLifetime: TimeInterval = 36 * 24 * 60 * 60
 
     public init(accountID: Int) { self.accountID = accountID }
 
@@ -342,14 +356,16 @@ public struct RepositoryActivityState: Codable, Sendable {
         } else { pullRequestCommentState = nil }
         if settings.notifyWorkflowFailures {
             if var state = workflowFailureState {
-                for run in snapshot.workflowRuns.sorted(by: { $0.id < $1.id }) {
+                let oldestStart = snapshot.checkedAt.addingTimeInterval(-Self.workflowAttemptLifetime)
+                for run in snapshot.workflowRuns.sorted(by: { $0.id < $1.id }) where run.runStartedAt >= oldestStart {
                     let name = run.repository.fullName
                     let key = "\(run.id)-\(run.runAttempt)"
                     guard run.status == "completed", run.conclusion == "failure",
                           run.id > 0, run.runAttempt > 0, snapshot.account.owns(name),
                           state.accepts(key, createdAt: run.updatedAt),
                           let url = Self.repositoryURL(name)?.appendingPathComponent("actions/runs/\(run.id)/attempts/\(run.runAttempt)") else { continue }
-                    state.seen[key] = run.updatedAt
+                    // Store the attempt start, not updated_at, so later rewrites cannot shorten retention.
+                    state.seen[key] = run.runStartedAt
                     let branch = run.headBranch.map { " on \($0)" } ?? ""
                     alerts.append(RepositoryToast(
                         id: "workflow-failure-\(key)", repository: name, title: "CI pipeline failed",
@@ -357,7 +373,9 @@ public struct RepositoryActivityState: Codable, Sendable {
                     ))
                 }
                 // Partial CI results may alert, but must not move past events still waiting to be fetched.
-                if snapshot.workflowFailureErrors.isEmpty { state.finish(at: snapshot.checkedAt) }
+                if snapshot.workflowFailureErrors.isEmpty {
+                    state.finish(at: snapshot.checkedAt, retaining: Self.workflowAttemptLifetime)
+                }
                 workflowFailureState = state
             } else { workflowFailureState = ActivityState(startedAt: snapshot.checkedAt, checkedAt: snapshot.checkedAt) }
         } else { workflowFailureState = nil }
