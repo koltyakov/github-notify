@@ -644,4 +644,170 @@ final class RepositoryActivityTests: XCTestCase {
             "workflow-failure-300-1", "workflow-failure-301-2", "workflow-failure-302-1",
         ])
     }
+
+    private func reloaded(_ state: RepositoryActivityState) throws -> RepositoryActivityState {
+        try JSONDecoder().decode(RepositoryActivityState.self, from: JSONEncoder().encode(state))
+    }
+
+    private func savedJSON(_ state: RepositoryActivityState) throws -> String {
+        String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+    }
+
+    // Saved activity from before attempts were retained: CI checkpoint present, seen attempts pruned.
+    private func legacyWorkflowState(
+        startedAt: Date, checkedAt: Date, unread: [RepositoryToast] = []
+    ) throws -> RepositoryActivityState {
+        struct Saved: Encodable {
+            struct Workflow: Encodable {
+                let startedAt: Date
+                let checkedAt: Date
+                let seen: [String: Date] = [:]
+            }
+            let accountID = 1
+            let seenIssues: [String: Date] = [:]
+            let workflowFailureState: Workflow
+            let unreadActivity: [RepositoryToast]
+        }
+        let saved = Saved(workflowFailureState: .init(startedAt: startedAt, checkedAt: checkedAt), unreadActivity: unread)
+        return try JSONDecoder().decode(RepositoryActivityState.self, from: JSONEncoder().encode(saved))
+    }
+
+    private func workflowFailureToast(_ id: Int, attempt: Int = 1) -> RepositoryToast {
+        RepositoryToast(
+            id: "workflow-failure-\(id)-\(attempt)", repository: "owner/repo", title: "CI pipeline failed",
+            body: "Build on main, run #42", url: URL(string: "https://github.com/owner/repo/actions/runs/\(id)/attempts/\(attempt)")!
+        )
+    }
+
+    func testUpgradeRecordsDismissedAndUnreadAttemptsSilentlyBeforeRewrites() throws {
+        // Run 300 was delivered and dismissed before upgrading; run 301 is still unread.
+        let unread = workflowFailureToast(301)
+        var state = try legacyWorkflowState(startedAt: start.addingTimeInterval(-30 * Self.day), checkedAt: start, unread: [unread])
+        let handled = try [workflowRun(300, after: -Self.day), workflowRun(301, after: -2 * Self.day)]
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: handled, after: 60), settings: Settings()).isEmpty)
+        XCTAssertEqual(state.unreadEvents, [unread])
+        state = try reloaded(state)
+
+        let rewritten = try [
+            workflowRun(300, after: 7 * Self.day - 30, startedAfter: -Self.day - 300),
+            workflowRun(301, after: 7 * Self.day - 30, startedAfter: -2 * Self.day - 300),
+        ]
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: rewritten, after: 7 * Self.day), settings: Settings()).isEmpty)
+        XCTAssertEqual(state.unreadEvents, [unread])
+    }
+
+    func testUpgradeStillAlertsLateFailuresAndRerunsOfRecordedAttempts() throws {
+        var state = try legacyWorkflowState(startedAt: start.addingTimeInterval(-30 * Self.day), checkedAt: start)
+        let runs = try [
+            // Started before the saved checkpoint and failed after it.
+            workflowRun(300, after: 30, startedAfter: -3600),
+            workflowRun(301, after: -Self.day),
+        ]
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: runs, after: 60), settings: Settings()).map(\.id),
+                       ["workflow-failure-300-1"])
+        state = try reloaded(state)
+        let rerun = try workflowRun(301, attempt: 2, after: 100, startedAfter: 65)
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: runs + [rerun], after: 120), settings: Settings()).map(\.id),
+                       ["workflow-failure-301-2"])
+        XCTAssertEqual(state.unreadEvents.map(\.id), ["workflow-failure-300-1", "workflow-failure-301-2"])
+    }
+
+    func testFailuresBeforeAlertEnablementAreRecordedSilently() throws {
+        var state = RepositoryActivityState(accountID: account.id)
+        // The first check makes no CI requests, so the baseline snapshot has no runs.
+        XCTAssertTrue(state.alerts(for: snapshot(), settings: Settings()).isEmpty)
+        let runs = try [
+            workflowRun(300, after: -Self.day),
+            // Inside the overlap window, but before alerts were enabled.
+            workflowRun(301, after: -60),
+            workflowRun(302, after: 30),
+        ]
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: runs, after: 60), settings: Settings()).map(\.id),
+                       ["workflow-failure-302-1"])
+        state = try reloaded(state)
+
+        let rewritten = try [
+            workflowRun(300, after: 3 * Self.day - 30, startedAfter: -Self.day - 300),
+            workflowRun(301, after: 3 * Self.day - 30, startedAfter: -360),
+        ]
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: rewritten, after: 3 * Self.day), settings: Settings()).isEmpty)
+        XCTAssertEqual(state.unreadEvents.map(\.id), ["workflow-failure-302-1"])
+    }
+
+    func testReenabledAlertsRecordFailuresFromDisabledPeriodSilently() throws {
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: [try workflowRun(after: 30)], after: 60), settings: Settings()).count, 1)
+        state.dismiss(["workflow-failure-300-1"])
+
+        var disabled = Settings()
+        disabled.notifyWorkflowFailures = false
+        state.configure(disabled)
+        XCTAssertNil(state.workflowFailuresCheckedAt)
+        _ = state.alerts(for: snapshot(after: Self.day), settings: disabled)
+        // Re-enabling starts a new request-free baseline.
+        XCTAssertTrue(state.alerts(for: snapshot(after: 2 * Self.day), settings: Settings()).isEmpty)
+
+        let failedWhileDisabled = try workflowRun(301, after: Self.day)
+        let previous = try [workflowRun(after: 30), failedWhileDisabled]
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: previous, after: 2 * Self.day + 60), settings: Settings()).isEmpty)
+
+        let later = try [
+            workflowRun(300, after: 5 * Self.day - 30, startedAfter: -270),
+            workflowRun(301, after: 5 * Self.day - 30, startedAfter: Self.day - 300),
+            workflowRun(302, after: 5 * Self.day - 30),
+        ]
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: later, after: 5 * Self.day), settings: Settings()).map(\.id),
+                       ["workflow-failure-302-1"])
+    }
+
+    func testPartialCheckAlertsNewFailuresRecordsOldOnesAndHoldsCheckpoint() throws {
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        _ = state.alerts(for: snapshot(after: 60), settings: Settings())
+        let checkpoint = state.workflowFailuresCheckedAt
+        let partial = RepositoryActivitySnapshot(
+            account: account, repositories: [repository(10)], issues: [],
+            workflowRuns: try [workflowRun(300, after: 300), workflowRun(301, after: -Self.day)],
+            workflowFailureErrors: ["owner/another: The request timed out."],
+            checkedAt: start.addingTimeInterval(600), pollInterval: 60
+        )
+        XCTAssertEqual(state.alerts(for: partial, settings: Settings()).map(\.id), ["workflow-failure-300-1"])
+        XCTAssertEqual(state.workflowFailuresCheckedAt, checkpoint)
+        state = try reloaded(state)
+
+        let rewritten = try [
+            workflowRun(300, after: 1100, startedAfter: 0),
+            workflowRun(301, after: 1100, startedAfter: -Self.day - 300),
+        ]
+        let recovered = snapshot(workflowRuns: rewritten, after: 1200)
+        XCTAssertTrue(state.alerts(for: recovered, settings: Settings()).isEmpty)
+        XCTAssertEqual(state.workflowFailuresCheckedAt, recovered.checkedAt)
+    }
+
+    func testSilentlyRecordedAttemptsExpireAfterRetentionEvenDuringPartialChecks() throws {
+        let lifetime = RepositoryActivityState.workflowAttemptLifetime
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        let old = try workflowRun(after: -Self.day)
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: [old], after: 60), settings: Settings()).isEmpty)
+        XCTAssertTrue(try savedJSON(state).contains("300-1"))
+
+        // Still inside the window: the recorded attempt survives a reload and a later check.
+        state = try reloaded(state)
+        _ = state.alerts(for: snapshot(after: lifetime - 2 * Self.day), settings: Settings())
+        XCTAssertTrue(try savedJSON(state).contains("300-1"))
+
+        let checkpoint = state.workflowFailuresCheckedAt
+        let rewritten = try workflowRun(after: lifetime - 30, startedAfter: -Self.day - 300)
+        let partial = RepositoryActivitySnapshot(
+            account: account, repositories: [repository(10)], issues: [], workflowRuns: [rewritten],
+            workflowFailureErrors: ["owner/another: The request timed out."],
+            checkedAt: start.addingTimeInterval(lifetime), pollInterval: 60
+        )
+        XCTAssertTrue(state.alerts(for: partial, settings: Settings()).isEmpty)
+        XCTAssertFalse(try savedJSON(state).contains("300-1"))
+        XCTAssertEqual(state.workflowFailuresCheckedAt, checkpoint)
+        XCTAssertTrue(state.unreadEvents.isEmpty)
+    }
 }

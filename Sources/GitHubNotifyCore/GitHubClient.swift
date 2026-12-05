@@ -191,7 +191,9 @@ public struct GitHubClient: Sendable {
                 interval = max(interval, result.1)
             }
         }
-        if settings.notifyWorkflowFailures, let since = workflowFailuresSince {
+        // Without a saved checkpoint, the first check only sets the baseline and makes no CI requests.
+        if settings.notifyWorkflowFailures, workflowFailuresSince != nil {
+            let oldestStart = checkedAt.addingTimeInterval(-RepositoryActivityState.workflowAttemptLifetime)
             var visitedRepositories = Set<Int>()
             for repository in repositories where visitedRepositories.insert(repository.id).inserted {
                 let path = try repositoryPath(repository.fullName) + "/actions/runs"
@@ -201,10 +203,11 @@ public struct GitHubClient: Sendable {
                         additionalPaginationPaths: ["/repositories/\(repository.id)/actions/runs"],
                         decode: { try $0.decode(WorkflowRunsPage.self, from: $1).workflowRuns }
                     )
-                    // Filter on update time, not creation time. A run may fail long after it started,
-                    // and reruns keep the original creation time and run ID.
+                    // Filter on the attempt's start, not creation or update time. Reruns keep the original
+                    // creation time, and GitHub rewrites updated_at long after a failure. Runs with an old
+                    // updated_at are kept so activity state can record them before any later rewrite.
                     workflowRuns += result.0.filter {
-                        $0.updatedAt >= since.addingTimeInterval(-120) && $0.repository.fullName == repository.fullName
+                        $0.runStartedAt >= oldestStart && $0.repository.fullName == repository.fullName
                     }
                     interval = max(interval, result.1)
                 } catch GitHubError.http(status: 404, retryAfter: nil) {

@@ -189,8 +189,8 @@ public struct RepositoryActivityState: Codable, Sendable {
             createdAt >= startedAt && createdAt >= checkedAt.addingTimeInterval(-120) && seen[id] == nil
         }
 
-        mutating func finish(at date: Date, retaining retention: TimeInterval = 120) {
-            seen = seen.filter { $0.value >= date.addingTimeInterval(-retention) }
+        mutating func finish(at date: Date) {
+            seen = seen.filter { $0.value >= date.addingTimeInterval(-120) }
             checkedAt = date
         }
     }
@@ -200,7 +200,7 @@ public struct RepositoryActivityState: Codable, Sendable {
     // GitHub cancels any workflow run after 35 days, including queueing and approval waits,
     // and each rerun attempt gets a fresh run_started_at. So an attempt that started more
     // than 35 days ago can no longer fail. One extra day covers clock skew and delayed
-    // checks. Delivered attempts stay deduplicated for the same window.
+    // checks. Delivered and silently recorded attempts stay deduplicated for the same window.
     public static let workflowAttemptLifetime: TimeInterval = 36 * 24 * 60 * 60
 
     public init(accountID: Int) { self.accountID = accountID }
@@ -362,9 +362,16 @@ public struct RepositoryActivityState: Codable, Sendable {
                     let key = "\(run.id)-\(run.runAttempt)"
                     guard run.status == "completed", run.conclusion == "failure",
                           run.id > 0, run.runAttempt > 0, snapshot.account.owns(name),
-                          state.accepts(key, createdAt: run.updatedAt),
-                          let url = Self.repositoryURL(name)?.appendingPathComponent("actions/runs/\(run.id)/attempts/\(run.runAttempt)") else { continue }
-                    // Store the attempt start, not updated_at, so later rewrites cannot shorten retention.
+                          state.seen[key] == nil else { continue }
+                    // Seen entries store the attempt start, not updated_at, so later rewrites cannot shorten retention.
+                    guard state.accepts(key, createdAt: run.updatedAt) else {
+                        // updated_at is never earlier than the attempt's completion. An attempt rejected for
+                        // its time finished before the checkpoint overlap or before alerts were enabled, so it
+                        // was already delivered or predates alerts. Record it so a later rewrite cannot replay it.
+                        state.seen[key] = run.runStartedAt
+                        continue
+                    }
+                    guard let url = Self.repositoryURL(name)?.appendingPathComponent("actions/runs/\(run.id)/attempts/\(run.runAttempt)") else { continue }
                     state.seen[key] = run.runStartedAt
                     let branch = run.headBranch.map { " on \($0)" } ?? ""
                     alerts.append(RepositoryToast(
@@ -372,10 +379,10 @@ public struct RepositoryActivityState: Codable, Sendable {
                         body: "\(run.name ?? "Workflow")\(branch), run #\(run.runNumber)", url: url
                     ))
                 }
+                // Expired attempts are rejected by start time, so pruning is safe even after partial checks.
+                state.seen = state.seen.filter { $0.value >= oldestStart }
                 // Partial CI results may alert, but must not move past events still waiting to be fetched.
-                if snapshot.workflowFailureErrors.isEmpty {
-                    state.finish(at: snapshot.checkedAt, retaining: Self.workflowAttemptLifetime)
-                }
+                if snapshot.workflowFailureErrors.isEmpty { state.checkedAt = snapshot.checkedAt }
                 workflowFailureState = state
             } else { workflowFailureState = ActivityState(startedAt: snapshot.checkedAt, checkedAt: snapshot.checkedAt) }
         } else { workflowFailureState = nil }
