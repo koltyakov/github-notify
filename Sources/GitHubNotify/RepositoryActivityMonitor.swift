@@ -44,6 +44,7 @@ final class RepositoryActivityMonitor {
         try store.save(updated)
         state = updated
         onChange?(state)
+        notifications.removeDelivered(matching: ids)
     }
 
     func stop() { task?.cancel() }

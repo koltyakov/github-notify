@@ -56,6 +56,18 @@ final class RepositoryActivityTests: XCTestCase {
         XCTAssertTrue(state.alerts(for: snapshot(500, after: 60), settings: Settings()).isEmpty)
     }
 
+    func testDismissedActivityMatchesDeliveredBanners() {
+        let dismissed: Set = ["issue-7", "workflow-failure-300-2"]
+        XCTAssertTrue(RepositoryActivityState.banner("issue-7", matchesDismissed: dismissed))
+        XCTAssertFalse(RepositoryActivityState.banner("issue-8", matchesDismissed: dismissed))
+        // One unread CI row stands for every attempt banner of its run.
+        XCTAssertTrue(RepositoryActivityState.banner("workflow-failure-300-1", matchesDismissed: dismissed))
+        XCTAssertTrue(RepositoryActivityState.banner("workflow-failure-300-2", matchesDismissed: dismissed))
+        XCTAssertFalse(RepositoryActivityState.banner("workflow-failure-301-1", matchesDismissed: dismissed))
+        XCTAssertFalse(RepositoryActivityState.banner("workflow-failure-3000-1", matchesDismissed: dismissed))
+        XCTAssertFalse(RepositoryActivityState.banner("test-workflow-failure-300-1", matchesDismissed: dismissed))
+    }
+
     func testUnreadActivityPersistsAndDismissalDoesNotReplayOrResetCheckpoints() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

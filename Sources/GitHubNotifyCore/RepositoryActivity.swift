@@ -211,10 +211,7 @@ public struct RepositoryActivityState: Codable, Sendable {
         var result: [RepositoryToast] = []
         var runs: [Int: (index: Int, attempt: Int)] = [:]
         for event in events {
-            let parts = event.id.split(separator: "-", omittingEmptySubsequences: false)
-            guard parts.count == 4, parts[0] == "workflow", parts[1] == "failure",
-                  let runID = Int(parts[2]), runID > 0,
-                  let attempt = Int(parts[3]), attempt > 0 else {
+            guard let (runID, attempt) = workflowAttempt(event.id) else {
                 result.append(event)
                 continue
             }
@@ -229,6 +226,22 @@ public struct RepositoryActivityState: Codable, Sendable {
             }
         }
         return result
+    }
+
+    private static func workflowAttempt(_ id: String) -> (run: Int, attempt: Int)? {
+        let parts = id.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "workflow", parts[1] == "failure",
+              let runID = Int(parts[2]), runID > 0,
+              let attempt = Int(parts[3]), attempt > 0 else { return nil }
+        return (runID, attempt)
+    }
+
+    // Whether a delivered banner belongs to a dismissed unread row. A CI row stands for
+    // every attempt of its run, and each attempt may have posted its own banner.
+    public static func banner(_ bannerID: String, matchesDismissed ids: Set<String>) -> Bool {
+        if ids.contains(bannerID) { return true }
+        guard let banner = workflowAttempt(bannerID) else { return false }
+        return ids.contains { workflowAttempt($0)?.run == banner.run }
     }
 
     public mutating func dismiss(_ ids: Set<String>) {
