@@ -438,17 +438,26 @@ final class RepositoryActivityTests: XCTestCase {
         XCTAssertTrue(state.alerts(for: changed, settings: Settings()).isEmpty)
     }
 
+    private static let day: TimeInterval = 24 * 60 * 60
+
+    // created_at is deliberately ancient: reruns keep it, so only run_started_at may gate alerts.
+    // A nil `startedAfter` defaults to five minutes before the update; `omitStart` drops the field.
     private func workflowRun(
-        _ id: Int = 300, attempt: Int = 1, after seconds: Double = 1,
+        _ id: Int = 300, attempt: Int = 1, after seconds: Double = 1, startedAfter: Double? = nil,
+        omitStart: Bool = false, createdAt: String = "2020-01-01T00:00:00Z",
         repository: String = "owner/repo", status: String = "completed", conclusion: String? = "failure"
     ) throws -> RepositoryWorkflowRun {
-        let json: [String: Any] = [
+        let formatter = ISO8601DateFormatter()
+        var json: [String: Any] = [
             "id": id, "name": "Build", "head_branch": "main", "run_number": 42, "run_attempt": attempt,
             "status": status, "conclusion": conclusion as Any? ?? NSNull(),
-            "created_at": "2020-01-01T00:00:00Z",
-            "updated_at": ISO8601DateFormatter().string(from: start.addingTimeInterval(seconds)),
+            "created_at": createdAt,
+            "updated_at": formatter.string(from: start.addingTimeInterval(seconds)),
             "repository": ["full_name": repository],
         ]
+        if !omitStart {
+            json["run_started_at"] = formatter.string(from: start.addingTimeInterval(startedAfter ?? seconds - 300))
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(RepositoryWorkflowRun.self, from: JSONSerialization.data(withJSONObject: json))
@@ -576,5 +585,63 @@ final class RepositoryActivityTests: XCTestCase {
         XCTAssertNil(state.workflowFailuresCheckedAt)
         XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: [try workflowRun()], after: 60), settings: Settings()).isEmpty)
         XCTAssertEqual(state.workflowFailuresCheckedAt, start.addingTimeInterval(60))
+    }
+
+    // GitHub rewrites updated_at on old runs during housekeeping. In one case, runs that
+    // failed in May showed a December updated_at and were reported as new failures.
+    func testOldFailedRunWithFreshUpdateTimeDoesNotResurface() throws {
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        let monthsAgo = ISO8601DateFormatter().string(from: start.addingTimeInterval(-190 * Self.day))
+        let housekeeping = try [
+            workflowRun(300, after: 30, startedAfter: -190 * Self.day),
+            // Without run_started_at, the first attempt's created_at is its start.
+            workflowRun(301, after: 31, omitStart: true, createdAt: monthsAgo),
+        ]
+        XCTAssertEqual(housekeeping[1].runStartedAt, start.addingTimeInterval(-190 * Self.day))
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: housekeeping, after: 60), settings: Settings()).isEmpty)
+        XCTAssertTrue(state.unreadEvents.isEmpty)
+        XCTAssertEqual(state.workflowFailuresCheckedAt, start.addingTimeInterval(60))
+    }
+
+    func testDismissedFailureDoesNotResurfaceWhenUpdateTimeIsRewrittenWithinLifetime() throws {
+        let lifetime = RepositoryActivityState.workflowAttemptLifetime
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        let run = try workflowRun(after: 30, startedAfter: -270)
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: [run], after: 60), settings: Settings()).map(\.id),
+                       ["workflow-failure-300-1"])
+        state.dismiss(["workflow-failure-300-1"])
+        for days in [1.0, 7.0] { _ = state.alerts(for: snapshot(after: days * Self.day), settings: Settings()) }
+        state = try JSONDecoder().decode(RepositoryActivityState.self, from: JSONEncoder().encode(state))
+
+        // Short log retention can rewrite updated_at while the attempt is still within the cutoff.
+        let rewritten = try workflowRun(after: 7 * Self.day + 30, startedAfter: -270)
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: [rewritten], after: 7 * Self.day + 60), settings: Settings()).isEmpty)
+        XCTAssertTrue(state.unreadEvents.isEmpty)
+
+        // After the cutoff the dedupe entry is dropped, and the start-time check alone rejects it.
+        let late = try workflowRun(after: lifetime - 30, startedAfter: -270)
+        XCTAssertTrue(state.alerts(for: snapshot(workflowRuns: [late], after: lifetime), settings: Settings()).isEmpty)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(state), as: UTF8.self).contains("300-1"))
+        XCTAssertTrue(state.unreadEvents.isEmpty)
+    }
+
+    func testLongRunningFailuresAndFreshRerunAttemptsStillAlert() throws {
+        let lifetime = RepositoryActivityState.workflowAttemptLifetime
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        let monthAgo = ISO8601DateFormatter().string(from: start.addingTimeInterval(-29 * Self.day))
+        let runs = try [
+            // Ran until GitHub's 35-day workflow limit, then failed after the last check.
+            workflowRun(300, after: 30, startedAfter: 60 - 35 * Self.day),
+            // A rerun keeps its old created_at, but the new attempt starts fresh.
+            workflowRun(301, attempt: 2, after: 30, startedAfter: 0, createdAt: monthAgo),
+            workflowRun(302, after: 30, startedAfter: 60 - lifetime),
+            workflowRun(303, after: 30, startedAfter: 60 - lifetime - 1),
+        ]
+        XCTAssertEqual(state.alerts(for: snapshot(workflowRuns: runs, after: 60), settings: Settings()).map(\.id), [
+            "workflow-failure-300-1", "workflow-failure-301-2", "workflow-failure-302-1",
+        ])
     }
 }
