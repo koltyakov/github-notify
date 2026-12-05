@@ -478,18 +478,33 @@ final class GitHubClientTests: XCTestCase {
         return settings
     }
 
-    func testWorkflowFailurePollingUsesOwnedRepositoriesWrappedPagesAndUpdateTimes() async throws {
+    // Workflow fixtures must be relative to the check time, which drops attempts started over 36 days ago.
+    private func iso(daysAgo days: Double) -> String {
+        ISO8601DateFormatter().string(from: Date().addingTimeInterval(-days * 24 * 60 * 60))
+    }
+
+    func testWorkflowFailurePollingUsesOwnedRepositoriesWrappedPagesAndAttemptStartTimes() async throws {
         let transport = MockTransport([
             .init(body: #"[{"id":10,"full_name":"owner/repo","stargazers_count":5},{"id":10,"full_name":"owner/repo","stargazers_count":5},{"id":20,"full_name":"other/repo","stargazers_count":8}]"#),
             .init(headers: ["X-Poll-Interval": "180", "Link": "<https://api.github.com/repos/owner/repo/actions/runs?page=2&status=failure>; rel=\"next\""],
-                  body: #"{"workflow_runs":[{"id":300,"name":"Build","head_branch":null,"run_number":42,"status":"completed","conclusion":"failure","created_at":"2020-01-01T00:00:00Z","updated_at":"2023-11-14T22:13:21Z","repository":{"full_name":"owner/repo"}}]}"#),
-            .init(body: #"{"workflow_runs":[{"id":299,"run_number":41,"run_attempt":2,"status":"completed","conclusion":"failure","updated_at":"2020-01-01T00:00:00Z","repository":{"full_name":"owner/repo"}},{"id":301,"run_number":43,"status":"completed","conclusion":"failure","updated_at":"2023-11-14T22:13:21Z","repository":{"full_name":"owner/another"}}]}"#),
+                  // Updated well before the checkpoint: still returned, so activity state can record it.
+                  body: #"{"workflow_runs":[{"id":300,"name":"Build","head_branch":null,"run_number":42,"status":"completed","conclusion":"failure","created_at":"\#(iso(daysAgo: 2))","updated_at":"\#(iso(daysAgo: 2))","repository":{"full_name":"owner/repo"}}]}"#),
+            .init(body: #"""
+            {"workflow_runs":[
+              {"id":299,"run_number":41,"run_attempt":2,"status":"completed","conclusion":"failure","created_at":"\#(iso(daysAgo: 40))","run_started_at":"\#(iso(daysAgo: 37))","updated_at":"\#(iso(daysAgo: 0))","repository":{"full_name":"owner/repo"}},
+              {"id":298,"run_number":40,"run_attempt":2,"status":"completed","conclusion":"failure","created_at":"2020-01-01T00:00:00Z","run_started_at":"\#(iso(daysAgo: 1))","updated_at":"\#(iso(daysAgo: 1))","repository":{"full_name":"owner/repo"}},
+              {"id":297,"run_number":39,"status":"completed","conclusion":"failure","created_at":"2020-01-01T00:00:00Z","updated_at":"\#(iso(daysAgo: 0))","repository":{"full_name":"owner/repo"}},
+              {"id":301,"run_number":43,"status":"completed","conclusion":"failure","created_at":"\#(iso(daysAgo: 0))","updated_at":"\#(iso(daysAgo: 0))","repository":{"full_name":"owner/another"}}
+            ]}
+            """#),
         ])
         let result = try await GitHubClient(transport: transport).repositoryActivity(
             token: "test", account: GitHubAccount(id: 1, login: "owner"), issuesSince: nil,
-            workflowFailuresSince: Date(timeIntervalSince1970: 1_700_000_000), settings: workflowOnlySettings()
+            workflowFailuresSince: Date().addingTimeInterval(-3600), settings: workflowOnlySettings()
         )
-        XCTAssertEqual(result.workflowRuns.map(\.id), [300])
+        // 299 started over 36 days ago and 297 falls back to an old created_at, despite fresh updates.
+        // 298 is a recent rerun of an old run. 301 belongs to another repository.
+        XCTAssertEqual(result.workflowRuns.map(\.id), [300, 298])
         XCTAssertEqual(result.workflowRuns.first?.runAttempt, 1)
         XCTAssertNil(result.workflowRuns.first?.headBranch)
         XCTAssertEqual(result.pollInterval, 180)
@@ -527,12 +542,12 @@ final class GitHubClientTests: XCTestCase {
             .init(body: #"[{"id":10,"full_name":"owner/repo","stargazers_count":5}]"#),
             .init(headers: ["Link": "<\(firstPage)>; rel=\"next\""], body: #"{"workflow_runs":[]}"#),
             .init(headers: ["Link": "<\(secondPage)>; rel=\"next\"", "X-Poll-Interval": "180"],
-                  body: #"{"workflow_runs":[{"id":300,"run_number":42,"status":"completed","conclusion":"failure","updated_at":"2023-11-14T22:13:21Z","repository":{"full_name":"owner/repo"}}]}"#),
-            .init(body: #"{"workflow_runs":[{"id":301,"run_number":43,"status":"completed","conclusion":"failure","updated_at":"2023-11-14T22:13:22Z","repository":{"full_name":"owner/repo"}}]}"#),
+                  body: #"{"workflow_runs":[{"id":300,"run_number":42,"status":"completed","conclusion":"failure","run_started_at":"\#(iso(daysAgo: 1))","updated_at":"\#(iso(daysAgo: 1))","repository":{"full_name":"owner/repo"}}]}"#),
+            .init(body: #"{"workflow_runs":[{"id":301,"run_number":43,"status":"completed","conclusion":"failure","run_started_at":"\#(iso(daysAgo: 1))","updated_at":"\#(iso(daysAgo: 1))","repository":{"full_name":"owner/repo"}}]}"#),
         ])
         let result = try await GitHubClient(transport: transport).repositoryActivity(
             token: "test", account: GitHubAccount(id: 1, login: "owner"), issuesSince: nil,
-            workflowFailuresSince: Date(timeIntervalSince1970: 1_700_000_000), settings: workflowOnlySettings()
+            workflowFailuresSince: Date().addingTimeInterval(-3600), settings: workflowOnlySettings()
         )
         XCTAssertEqual(result.workflowRuns.map(\.id), [300, 301])
         XCTAssertTrue(result.workflowFailureErrors.isEmpty)
@@ -645,11 +660,11 @@ final class GitHubClientTests: XCTestCase {
         let transport = MockTransport([
             .init(body: #"[{"id":10,"full_name":"owner/one","stargazers_count":5},{"id":20,"full_name":"owner/two","stargazers_count":8}]"#),
             .init(status: 500),
-            .init(body: #"{"workflow_runs":[{"id":300,"run_number":42,"status":"completed","conclusion":"failure","updated_at":"2023-11-14T22:13:21Z","repository":{"full_name":"owner/two"}}]}"#),
+            .init(body: #"{"workflow_runs":[{"id":300,"run_number":42,"status":"completed","conclusion":"failure","run_started_at":"\#(iso(daysAgo: 1))","updated_at":"\#(iso(daysAgo: 1))","repository":{"full_name":"owner/two"}}]}"#),
         ])
         let result = try await GitHubClient(transport: transport).repositoryActivity(
             token: "test", account: GitHubAccount(id: 1, login: "owner"), issuesSince: nil,
-            workflowFailuresSince: Date(timeIntervalSince1970: 1_700_000_000), settings: workflowOnlySettings()
+            workflowFailuresSince: Date().addingTimeInterval(-3600), settings: workflowOnlySettings()
         )
         XCTAssertEqual(result.workflowRuns.map(\.id), [300])
         XCTAssertEqual(result.workflowFailureErrors.count, 1)
