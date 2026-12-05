@@ -74,6 +74,21 @@ final class NativeNotifications: NSObject, UNUserNotificationCenterDelegate {
         return false
     }
 
+    // Clear banners for activity read in the app so Notification Center matches the unread feed.
+    func removeDelivered(matching ids: Set<String>) {
+        guard let center, !ids.isEmpty else { return }
+        Task {
+            let delivered = await withCheckedContinuation { continuation in
+                center.getDeliveredNotifications { @Sendable notifications in
+                    continuation.resume(returning: notifications.map(\.request.identifier))
+                }
+            }
+            // Remove only matching banners; other unread activity keeps its alerts.
+            let stale = delivered.filter { RepositoryActivityState.banner($0, matchesDismissed: ids) }
+            if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
+        }
+    }
+
     private func submit(id: String, content: UNMutableNotificationContent) async throws {
         guard let center else { throw failure("Build and launch the .app bundle to enable repository alerts.") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
