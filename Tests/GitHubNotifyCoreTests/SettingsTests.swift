@@ -49,6 +49,14 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(Settings.parseFavorites("owner/repo, ;\n^org/; owner/repo\n"), ["owner/repo", "^org/"])
     }
 
+    func testSavingExistingRegexPreferencesPreservesQuantifiersAndEscapedSeparators() throws {
+        let patterns = ["^org/api[0-9]{1,3}$", "regex:org/[a,b]", #"org/x\,y"#]
+        XCTAssertEqual(Settings.parseFavorites(patterns.joined(separator: ", ")), patterns)
+        var settings = Settings()
+        settings.favoriteRepos = ["regex:"]
+        XCTAssertThrowsError(try settings.validate())
+    }
+
     func testInvalidPatternsAreRejected() {
         var settings = Settings()
         settings.favoriteRepos = ["["]
@@ -68,6 +76,8 @@ final class SettingsTests: XCTestCase {
         let store = SettingsStore(url: folder.appendingPathComponent("settings.json"))
         var settings = Settings()
         settings.favoriteRepos = ["^swiftlang/"]
+        settings.ciPollMinutes = 2
+        settings.starPollMinutes = 30
         settings.notifyStars = false
         settings.notifyIssues = false
         settings.notifyIssueComments = false

@@ -29,7 +29,7 @@ final class RepositoryActivityMonitorTests: XCTestCase {
             XCTAssertEqual(try? store.load()?.unreadEvents, state?.unreadEvents)
             published.append(state?.unreadEvents ?? [])
         }
-        try monitor.restore()
+        try monitor.restore(for: snapshot([]).account)
         XCTAssertTrue(try monitor.receive(snapshot([]), settings: Settings()).isEmpty)
         let alerts = try monitor.receive(snapshot([2], after: 60), settings: Settings())
         XCTAssertEqual(alerts.count, 1)
@@ -43,7 +43,7 @@ final class RepositoryActivityMonitorTests: XCTestCase {
         let next = try monitor.receive(snapshot([2, 3], after: 180), settings: Settings())
         XCTAssertEqual(next.count, 1)
         let restored = RepositoryActivityMonitor(store: store)
-        try restored.restore()
+        try restored.restore(for: snapshot([]).account)
         XCTAssertEqual(restored.state?.unreadEvents, next)
         XCTAssertTrue(try restored.receive(snapshot([2, 3], after: 240), settings: Settings()).isEmpty)
         XCTAssertEqual(restored.state?.unreadEvents, next)
@@ -61,7 +61,7 @@ final class RepositoryActivityMonitorTests: XCTestCase {
     }
 
     @MainActor
-    func testDisabledActivityStillRestoresUnreadEvents() throws {
+    func testDisabledActivityVerifiesIdentityBeforePublishingAndClearsOnAccountSwitch() async throws {
         let store = store()
         let monitor = RepositoryActivityMonitor(store: store)
         try monitor.receive(snapshot([]), settings: Settings())
@@ -75,13 +75,69 @@ final class RepositoryActivityMonitorTests: XCTestCase {
         settings.notifyPullRequestComments = false
         settings.notifyWorkflowFailures = false
         let restored = RepositoryActivityMonitor(store: store)
+        let transport = PollingTransport([
+            .init(body: #"{"id":1,"login":"owner"}"#),
+            .init(body: #"{"id":9,"login":"another"}"#),
+        ])
+        let client = GitHubClient(transport: transport)
         var published: [RepositoryToast] = []
-        restored.onChange = { published = $0?.unreadEvents ?? [] }
-        restored.start(token: "", settings: settings)
+        restored.onChange = { published += $0?.unreadEvents ?? [] }
+        restored.start(token: "owner-token", settings: settings, client: client)
         defer { restored.stop() }
+        XCTAssertTrue(published.isEmpty)
+        await restored.task?.value
         XCTAssertEqual(published, alerts)
         XCTAssertEqual(restored.state?.unreadEvents, alerts)
         XCTAssertEqual(try store.load()?.unreadEvents, alerts)
+
+        published = []
+        restored.start(token: "another-token", settings: settings, client: client)
+        XCTAssertNil(restored.state)
+        XCTAssertNil(restored.account)
+        await restored.task?.value
+        XCTAssertTrue(published.isEmpty)
+        XCTAssertEqual(restored.account?.login, "another")
+        XCTAssertEqual(restored.state?.accountID, 9)
+        XCTAssertEqual(try store.load()?.unreadEvents, [])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/user", "/user"])
+    }
+
+    @MainActor
+    func testBannerLaunchingAppDismissesOnlyAfterVerification() throws {
+        let store = store()
+        let monitor = RepositoryActivityMonitor(store: store)
+        try monitor.receive(snapshot([]), settings: Settings())
+        let alerts = try monitor.receive(snapshot([2], after: 60), settings: Settings())
+        let restored = RepositoryActivityMonitor(store: store)
+        restored.openedBanner(try XCTUnwrap(alerts.first).id)
+        XCTAssertNil(restored.state)
+        XCTAssertEqual(try store.load()?.unreadEvents, alerts)
+        try restored.restore(for: snapshot([]).account)
+        XCTAssertEqual(restored.state?.unreadEvents, [])
+        XCTAssertEqual(try store.load()?.unreadEvents, [])
+    }
+
+    @MainActor
+    func testMissingOrRejectedCredentialCannotPublishOrEraseUnverifiedCache() async throws {
+        let store = store()
+        let monitor = RepositoryActivityMonitor(store: store)
+        try monitor.receive(snapshot([]), settings: Settings())
+        let alerts = try monitor.receive(snapshot([2], after: 60), settings: Settings())
+        let transport = PollingTransport([.init(status: 401)])
+        let client = GitHubClient(transport: transport)
+        var published: [RepositoryToast] = []
+        monitor.onChange = { published += $0?.unreadEvents ?? [] }
+        monitor.start(token: "", settings: Settings(), client: client)
+        XCTAssertNil(monitor.state)
+        monitor.start(token: "rejected", settings: Settings(), client: client)
+        await monitor.task?.value
+        XCTAssertNil(monitor.account)
+        XCTAssertNil(monitor.state)
+        XCTAssertTrue(published.isEmpty)
+        XCTAssertEqual(try store.load()?.unreadEvents, alerts)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
     }
 
     @MainActor

@@ -1,142 +1,117 @@
 # GitHub Notify
 
-A small menu bar app for unread GitHub notifications. The macOS app uses Swift and AppKit, runs natively on Apple Silicon, and has no third-party dependencies or browser-based UI.
+See unread GitHub notifications in your macOS menu bar. Open a thread, filter by repository, or mark the visible items as read. You can also get silent alerts for activity on repositories you own.
 
-The original Go app lives in [`legacy/`](legacy/) and supports Windows and Linux only. The native macOS app generates its app and menu-bar icons from [`assets/icon.png`](assets/icon.png), adding status badges during the bundle build. The legacy app keeps its tray artwork in [`assets/`](assets/).
+**Windows or Linux?** See the [Go tray app guide](legacy/README.md).
 
-## macOS
+## Get started on macOS
 
-Requires macOS 13 or later. Builds target the current Mac's architecture by default. Apple Silicon builds require no Rosetta.
+Requires macOS 13 or later, Swift 6, and Apple's Command Line Tools. Run `xcode-select --install` if you need the tools.
 
-- Combined unread GitHub notification and local repository-activity counts, with a per-repository tooltip in the menu bar.
-- Left-click for unread notifications and activity grouped by repository; click an entry to open it on GitHub and mark it read. Right-click or Control-click for settings, filters, and other controls.
-- Favorite repositories using names, wildcard patterns, or regular expressions, plus a favorites-only filter.
-- A **My repositories** filter for unread counts and marking only your own repositories as read.
-- Mark the displayed repositories as read, without clearing notifications newer than the last check.
-- Native settings window, token storage in Keychain, and macOS login items.
-- Silent, clickable macOS banners for stars, unstars, forks, new issues and pull requests, comments on both, and failed GitHub Actions runs.
-- Asynchronous network requests with pagination, GitHub polling hints, and rate-limit delays.
-
-### Build and run
-
-Install Apple's Command Line Tools with `xcode-select --install`. Swift 6 or later is required. Running the XCTest suite also requires full Xcode, selected with `xcode-select`.
+From the repository root:
 
 ```sh
-make app
-open "dist/GitHub Notify.app"
-```
-
-For everyday use, copy `dist/GitHub Notify.app` to `/Applications` before enabling launch at login. Use the menu bar's Settings item to enter a **classic personal access token** with the `notifications` and `repo` scopes. The Get token and Create token on GitHub buttons open GitHub's token creation page with both scopes selected.
-
-Or build and install directly:
-
-```sh
-make install                                 # Build and install/update in /Applications
-make install INSTALL_DIR="$HOME/Applications" # Per-user installation
-```
-
-On macOS, installation builds for the current Mac's architecture, preserves preferences and Keychain data, and restarts the destination app if it was running. It stages the replacement before stopping the old app and keeps a backup until replacement succeeds. On Windows and Linux, the same root command delegates to the legacy Go app's native `go install` target. Installation does not enable launch at login or start the app on its first install.
-
-```sh
-make build                  # Optimized executable for the current Mac
-make test                   # XCTest suite, requires Xcode
-make dmg                    # App, DMG, and SHA-256 checksum in dist/
-make arch=universal app     # Native arm64 and x86_64 bundle
-make arch=x86_64 app        # Intel-only bundle
-make version=1.2.3 dmg      # Set bundle and installer version
-```
-
-`make run` builds and opens the app. `swift build` builds a debug executable, which uses SF Symbols if the bundled artwork is unavailable. Launch at login requires the `.app` bundle.
-
-Local builds use `git describe --tags --always --dirty` as their version, including the nearest tag, commits since the tag, and any uncommitted changes. Without tags, Git supplies the commit hash; without Git metadata, the version is `dev`. About shows the full version. macOS bundle version fields use the tag's numeric `major.minor.patch`, or `0.0.0` when no numeric version is available. Override it with `make version=1.2.3 app`, or `VERSION=1.2.3 /bin/bash scripts/bundle.sh` when running the script directly.
-
-Builds use Swift Package Manager plus macOS's `clang`, `sips`, `iconutil`, `codesign`, and `hdiutil`. Local signing setup also uses the built-in `security` and `openssl` tools. The app has no Dock icon and prevents duplicate instances. It sleeps between checks and checks again after the Mac wakes.
-
-### Settings and migration
-
-Preferences stay at `~/Library/Application Support/github-notify/settings.json`. The native app reads the Go app's update frequency, favorite expressions, and filter mode. Empty favorite entries no longer match every repository. Invalid expressions are rejected when saving.
-
-The old encrypted token is not imported. Enter it once in Settings to store it in Keychain. Saving native settings removes the old token field from the JSON file. The native app never writes tokens to that file.
-
-Certificate-signed builds now use a stable credential helper and a new login-Keychain item named `com.koltyakov.github-notify.credentials.v1.<reader-hash>`. If upgrading from the earlier direct-Keychain implementation, paste your GitHub token into Settings once and save it. The old Keychain item is left untouched and is not automatically read, so migration does not trigger its repeated password prompts.
-
-Quit the old Go app before opening the native version. If you enabled launch at login in the old app, disable it there first, or remove its `github-notify` entry from `~/Library/LaunchAgents/`. Then enable launch at login in the native app. The app uses macOS's actual login-item status instead of automatically registering an old saved preference. macOS may ask you to approve the new item under System Settings > General > Login Items.
-
-Enter favorites on separate lines or separate them with commas. Wildcard patterns such as `owner/*` and `org/project-*` match whole repository names, with `*` matching any text. Explicit regular expressions such as `^owner/`, `^owner/repo$`, and `^owner/.*` still work, using Foundation regular expressions instead of Go's RE2 syntax. GitHub's minimum polling interval overrides a faster saved interval.
-
-### Repository alerts
-
-Choose **Filter mode > My repositories** in the menu to restrict unread counts, the tooltip, and **Mark as read** to repositories owned by the token's personal GitHub account. All-notifications and favorites-only modes remain available. The app identifies the account from the token, so no username or favorite pattern is needed. Repository activity, including stars, forks, and CI failures, adds local unread entries to the same dropdown and counter. Both sources use the selected repository filter.
-
-Left-click the menu-bar icon to see unread GitHub notifications and local repository activity, grouped by repository and limited by the same filter as the count. Clicking a GitHub notification opens its page, removes it immediately, and marks that thread as read in the background. If marking fails, the entry returns and the tooltip shows the error. Clicking a local activity entry opens its page and saves its dismissal locally, without calling GitHub's mark-as-read API. Clicking its macOS banner also dismisses the local entry. The counter updates immediately and disappears when no unread items remain. Local entries survive restarts and remain available if GitHub polling fails or an alert type is disabled. A failed local save leaves the entry unread.
-
-**Mark as read** dismisses only the displayed local events and marks only repositories with displayed GitHub threads as read on GitHub. Hidden local events and events arriving during the operation stay unread. GitHub threads and activity events are independent entries, so the same issue can appear in both sources. Long titles are shortened in the dropdown; hover to see the full title and activity details. Right-click or Control-click the icon to access **Filter mode**, **Mark as read**, and the existing controls. Opening the dropdown uses cached data without additional API requests.
-
-Activity detection always covers only your own repositories, regardless of the selected menu filter. Settings has separate toggles for stars and unstars, forks, new issues, new pull requests, issue comments, pull request comments, and CI pipeline failures. All are enabled by default. Allow GitHub Notify when macOS requests notification permission. If permission was denied, use **Open notification settings** in the app's Settings. Banners require the `.app` bundle, not the bare executable from `swift run`. Local unread activity still works without banner permission.
-
-To send a test without accessing GitHub or changing saved baselines, run `"dist/GitHub Notify.app/Contents/MacOS/github-notify" --test-notification` after building the app. This works even if another instance is running and reports whether Notification Center confirms delivery.
-
-Alerts cover repositories owned by the token's personal GitHub account, regardless of the menu's favorites filter. Organization-owned repositories are not included. Use a classic token with `notifications` and `repo` scopes for full repository-alert support, including private repositories. The `repo` scope grants broad repository access; this app only reads activity and marks notifications as read. If you created a token using the older notifications-only link, update its scopes on GitHub or create a new token and save it in Settings. Updating the app does not change existing token permissions.
-
-The first successful check establishes a silent baseline. Later checks run at most once per minute automatically, or slower if configured or requested by GitHub. The app saves each repository's stargazer list with GitHub account IDs and usernames. Star banners name the users added or removed since the previous successful check, even when the total star count stays the same. Username changes alone do not trigger alerts. Upgrading from count-only tracking establishes a fresh, silent stargazer baseline, so earlier removals cannot be identified retroactively. A removed account can also mean the account was deleted or GitHub stopped listing it, not necessarily an intentional unstar. Fork banners still report net increases in fork counts.
-
-Stargazer tracking fetches every page for each owned repository with stars on every check, adding one request per 100 stargazers or part thereof. Repositories reporting zero stars use an empty list without an additional request. Failed or incomplete list requests keep the previous saved list for a later retry and do not block other activity alerts. Stars added and removed entirely between checks cannot be detected.
-
-Issue and pull request banners report newly created threads, including threads already closed by the time of the check. Comment banners cover conversations on issues and pull requests, plus inline pull request review comments. Your own comments and edits to old comments do not trigger alerts. Clicking a banner opens the stargazers, forks, issue, pull request, or specific comment on GitHub. Focus modes and macOS notification settings can suppress banners.
-
-CI pipeline failure banners cover completed GitHub Actions runs with a `failure` conclusion, not successful, cancelled, or timed-out runs or external CI providers. Each banner shows the workflow and branch and opens the failed run attempt. Failed reruns can alert again, but the same attempt does not repeat after restarting. Runs that started before the last check can still trigger an alert when they fail. Attempts that started more than 36 days before a check are ignored. GitHub cancels workflow runs after 35 days, and the extra day covers delayed checks. This stops old failures from coming back when GitHub later rewrites a run's update time, for example when its logs expire. Failures that finished before the last check, or before CI alerts were turned on, are remembered without an alert so a later update can't bring them back. This includes failures that were already read before upgrading. This adds paginated failed-run requests for each owned repository on every check, so accounts with many repositories or failed runs use more API quota. Repositories where Actions returns 404 are skipped. The existing classic token's `repo` scope covers these requests; no `workflow` scope is needed. Each detected failure also adds a local unread entry.
-
-Failed CI checks do not discard issue or other activity alerts. Errors are logged, and the CI checkpoint stays unchanged until a complete check succeeds, so later checks can recover missed runs without repeating delivered alerts. GitHub rate-limit delays still apply.
-
-Baselines and local unread events are saved together in `~/Library/Application Support/github-notify/activity.json` to avoid repeats or lost entries after restarting. Existing activity files upgrade with an empty unread list; previously delivered banners are not imported. Dismissing an event does not reset its detection baseline. Turning an alert type off and back on establishes a fresh baseline for that type without clearing existing unread entries. Switching GitHub accounts establishes a new activity baseline and clears the previous account's local entries. Repository alerts run without a status row in the menu. Errors go to the macOS system log under the `com.koltyakov.github-notify` subsystem and `RepositoryActivity` category, without interrupting unread-notification polling.
-
-### Signing and distribution
-
-By default, builds without a configured signing identity use ad-hoc signing. Its identity changes with the executable, which can make Keychain ask for access again after each rebuild, even after **Always Allow**. For local development, configure a reusable app-specific signing identity once:
-
-```sh
-make setup-signing
 make install
+open "/Applications/GitHub Notify.app"
 ```
 
-Setup creates a self-signed certificate trusted for code signing only, with its private key in a separate Keychain under `~/Library/Application Support/github-notify/signing/`. Its generated unlock password is stored in that private directory with owner-only permissions. The signing Keychain is appended to the search list without removing existing entries or changing the default Keychain. The login Keychain and GitHub-token access rules are not changed. Local builds automatically reuse this identity. Do not copy the signing directory into the repository or share it.
+To try the app without installing it, run `make run`. For a per-user install, run `make install INSTALL_DIR="$HOME/Applications"` and open the app from that folder.
 
-A stable certificate alone is not sufficient for the login Keychain. For locally signed apps, macOS also applies a per-binary partition restriction, which can prompt after every rebuild even when the certificate and designated requirement are unchanged.
+1. Right-click the menu bar icon and choose **Settings**.
+2. Click **Create token on GitHub**. Create a classic personal access token with `notifications` and `repo` selected. The `repo` scope grants broad repository access, including private repositories.
+3. Paste the token into Settings and click **Save**. The app stores it in your login Keychain.
+4. Allow macOS notifications if you want banners. You can also enable **Launch at login** in Settings.
 
-Certificate-signed builds therefore access the token through a small helper whose binary is cached independently of the Swift/UI app. The helper authenticates its actual parent by bundle identifier and signing certificate before accessing Keychain; the app authenticates the helper before sending it a token. Tokens remain in the login Keychain, never in files or command-line arguments. The helper disables automatic password dialogs and reports denied or locked access instead. If the login Keychain is locked, unlock it in Keychain Access before saving the token. Use the installed copy consistently, and do not enable "allow all applications" on the token.
+Run `make install` again to update. It keeps your settings and Keychain data and restarts the installed app if it was running.
 
-Changing the helper's code or compiler can change its Keychain identity; UI-only rebuilds do not. A changed helper uses a fresh item, requiring the token to be pasted again rather than requesting passwords for the old hash-restricted item. Ad-hoc builds cannot authenticate this helper securely and retain the older direct-Keychain behavior. Use `make setup-signing` for local development.
+## Use the menu bar
 
-`make test-signing` checks signing selection and, when local signing is configured, verifies that two different test builds retain the same certificate-bound requirement. It never runs the app or reads the GitHub token.
+| Action | Result |
+| --- | --- |
+| Hover over the icon | See unread counts by repository or the latest polling error. |
+| Left-click | Browse unread items grouped by repository. |
+| Click an item | Open it on GitHub and mark it read. |
+| Right-click or Control-click | Open Settings, change filters, check now, or mark visible items as read. |
 
-After local signing is configured, `make test-credentials` exercises the real login Keychain using a disposable dummy item. It verifies that two different main-app builds can read through the unchanged helper without password dialogs, and that untrusted parents and helpers are rejected. The real token items are never queried or changed.
+The count includes GitHub threads and local activity alerts. The same issue can appear in both. Opening a thread marks it read on GitHub. Opening an activity alert or its banner dismisses it locally.
 
-`make test-icons` checks the About logo's 64-point size and separate 1x/2x representations using a native image cell. It renders comparison images under `.build/icon-tests/rendered/` without opening windows or accessing credentials.
+**Mark as read** applies only to visible repositories and local alerts. Notifications newer than the last check stay unread. If a write fails, the app resumes checking after a delay without repeating the write.
 
-Self-signed and ad-hoc builds are **not notarized** and are not a substitute for Developer ID distribution. Gatekeeper may block a downloaded build. CI still uses ad-hoc signing unless an identity is configured. To explicitly build ad-hoc, use `CODESIGN_IDENTITY=- make app`. For distribution outside your own machine, override the local identity with your Developer ID identity and notarize it through Apple:
+### Filters and favorites
+
+Choose **Filter mode** to show **All notifications**, **Favorite repos**, or **My repositories**. The last option shows repositories owned by your personal account.
+
+Enter favorites in Settings, one per line or separated by commas.
+
+| Example | Matches |
+| --- | --- |
+| `org/api.v1` | One exact name, ignoring case. The dot is literal. |
+| `owner/*` | Every repository under `owner`. |
+| `org/project-*` | Repositories under `org` whose names start with `project-`. |
+| `regex:^org/api[0-9]+$` | Names such as `org/api2` and `org/api42`. |
+
+Existing regular expressions such as `^owner/` and `owner/repo.*` still work. Use `regex:` when an expression looks like an exact name or wildcard.
+
+### Alerts and polling
+
+Activity alerts cover your personal repositories, regardless of the menu filter. The first check records the starting state silently. Turn individual alerts on or off in Settings.
+
+| Source | Default interval |
+| --- | ---: |
+| GitHub notifications | 30 seconds |
+| Issues, pull requests, comments, and forks | 1 minute |
+| Failed GitHub Actions runs | 5 minutes |
+| Stars and unstars | 10 minutes |
+
+Settings has separate intervals for notifications, CI failures, and stars. A slower notification interval also slows the other checks. **Check now** refreshes all enabled sources. The app reuses unchanged responses, defers large checks when quota runs low, and respects GitHub's rate limits.
+
+- **Comments** include inline pull request reviews. Your own comments and edits to old comments are excluded.
+- **Stars** show who joined or left the stargazer list. Incomplete lists are ignored. **Forks** report net increases.
+- **CI** alerts cover failed runs. A failed retry can alert again, but only the latest attempt appears in the dropdown.
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| No banners | Run the `.app` bundle. In Settings, click **Open notification settings** and check macOS Focus. Local alerts work without banner permission. |
+| Missing saved activity | Check your token and connection. The app verifies your account before showing saved activity. Switching accounts clears the previous account's local entries. |
+| Repeated Keychain prompts after rebuilding | Run `make setup-signing` once, then `make install`. Open the installed copy and save the token again. |
+| Launch at login needs approval | Open **System Settings > General > Login Items** and allow GitHub Notify. |
+
+Upgrading from the old Go app? Disable its login item and quit it first. The native app imports your frequency, favorites, and filter mode. Enter your token again in Settings.
+
+Preferences and unread activity live in `~/Library/Application Support/github-notify/` as `settings.json` and `activity.json`. To test banner delivery without contacting GitHub, run:
+
+```sh
+"/Applications/GitHub Notify.app/Contents/MacOS/github-notify" --test-notification
+```
+
+## Development
+
+The macOS app uses Swift, AppKit, and Swift Package Manager with no third-party dependencies. Builds target the current Mac by default.
+
+```sh
+make build                  # Release executable
+make app                    # App bundle in dist/
+make arch=universal app     # Apple Silicon and Intel
+make test                   # Requires full Xcode selected with xcode-select
+make test-icons             # Check 1x and 2x icon rendering
+make version=1.2.3 dmg      # DMG and SHA-256 checksum in dist/
+```
+
+<details>
+<summary>Signing and distribution</summary>
+
+Local builds use ad-hoc signing unless you configure a signing identity. `make setup-signing` creates a self-signed certificate in a separate Keychain. Keep `~/Library/Application Support/github-notify/signing/` private.
+
+Certificate-signed builds use a credential helper so UI rebuilds can reuse Keychain access. If the helper or its compiler changes, you may need to save the token again. Run `make test-signing` to check the signing identity and `make test-credentials` to test the helper with a disposable Keychain item.
+
+For distribution, sign with Developer ID and notarize the result with Apple. The release workflow publishes an ad-hoc signed Apple Silicon DMG and Windows and Linux archives. Gatekeeper may block the unnotarized DMG.
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make version=1.2.3 dmg
 ```
 
-Signing certificates and notarization credentials are not included. Use a consistent signing identity across updates so Keychain and login items can recognize the app. The release workflow publishes the ARM64 DMG and legacy Windows/Linux archives on version tags.
+</details>
 
-## Windows and Linux
-
-See [`legacy/README.md`](legacy/README.md) for the Go app's prerequisites and build commands. Swift and Xcode are not needed for those targets.
-
-## Source layout
-
-| Path | Contents |
-| --- | --- |
-| `Sources/GitHubNotify/` | AppKit menu, settings, Keychain, login items |
-| `Sources/GitHubNotifyCore/` | GitHub API, preferences, notification summaries |
-| `Sources/GitHubNotifyCredentials/` | Stable, authenticated login-Keychain helper |
-| `Tests/GitHubNotifyCoreTests/` | API and preferences regression tests |
-| `assets/` | Shared app icon, screenshots, and original tray artwork |
-| `packaging/`, `scripts/` | macOS bundle metadata and build script |
-| `legacy/` | Windows/Linux Go implementation and its build setup |
-
-## License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+[MIT license](LICENSE)

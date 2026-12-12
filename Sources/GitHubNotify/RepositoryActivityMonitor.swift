@@ -4,26 +4,52 @@ import os
 
 @MainActor
 final class RepositoryActivityMonitor {
-    private let client = GitHubClient()
     private let store: RepositoryActivityStore
     private let notifications = NativeNotifications()
     private let logger = Logger(subsystem: "com.koltyakov.github-notify", category: "RepositoryActivity")
-    private var task: Task<Void, Never>?
+    private(set) var task: Task<Void, Never>?
+    private var verifiedToken: String?
+    private(set) var account: GitHubAccount?
+    private(set) var accountError: (any Error)?
     private(set) var state: RepositoryActivityState?
+    private var pendingBannerOpens = Set<String>()
     var onChange: ((RepositoryActivityState?) -> Void)?
 
     init(store: RepositoryActivityStore = RepositoryActivityStore()) {
         self.store = store
-        notifications.onOpen = { [weak self] id in
-            guard let self else { return }
-            do { try self.dismiss([id]) }
-            catch { self.logger.error("Activity dismissal failed: \(error.localizedDescription, privacy: .public)") }
-        }
+        notifications.onOpen = { [weak self] id in self?.openedBanner(id) }
     }
 
-    func restore() throws {
-        state = try store.load()
-        onChange?(state)
+    func openedBanner(_ id: String) {
+        // A banner can launch the app before /user has returned. Don't read the cache early.
+        guard account != nil else {
+            pendingBannerOpens.insert(id)
+            return
+        }
+        do { try dismiss([id]) }
+        catch { logger.error("Activity dismissal failed: \(error.localizedDescription, privacy: .public)") }
+    }
+
+    func restore(for account: GitHubAccount, settings: Settings = Settings()) throws {
+        self.account = account
+        accountError = nil
+        state = nil
+        defer {
+            pendingBannerOpens.removeAll()
+            onChange?(state)
+        }
+        guard var saved = try store.load() else { return }
+        var remove = pendingBannerOpens
+        if saved.accountID != account.id {
+            remove = Set(saved.unreadEvents.map(\.id))
+            saved = RepositoryActivityState(accountID: account.id)
+        } else if !pendingBannerOpens.isEmpty {
+            saved.dismiss(pendingBannerOpens)
+        }
+        saved.configure(settings)
+        try store.save(saved)
+        state = saved
+        notifications.removeDelivered(matching: remove)
     }
 
     @discardableResult
@@ -33,6 +59,7 @@ final class RepositoryActivityMonitor {
         let alerts = updated.alerts(for: snapshot, settings: settings)
         // Commit unread events and checkpoints together, before submitting banners.
         try store.save(updated)
+        account = snapshot.account
         state = updated
         onChange?(state)
         return alerts
@@ -47,25 +74,31 @@ final class RepositoryActivityMonitor {
         notifications.removeDelivered(matching: ids)
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        task?.cancel()
+        task = nil
+    }
 
-    func start(token: String, settings: Settings) {
+    func start(token: String, settings: Settings, client: GitHubClient) {
         stop()
-        do {
-            try restore()
-            if var updated = state {
-                updated.configure(settings)
-                try store.save(updated)
-                state = updated
-            }
-        } catch {
-            logger.error("Repository activity could not load: \(error.localizedDescription, privacy: .public)")
-            return
+        // Never publish another credential's cache, even for one render during verification.
+        if token.isEmpty || verifiedToken != token {
+            verifiedToken = nil
+            account = nil
+            accountError = nil
+            state = nil
+            onChange?(nil)
         }
-        guard settings.hasRepositoryAlerts, !token.isEmpty else { return }
+        guard !token.isEmpty else { return }
         task = Task { [weak self] in
             guard let self else { return }
             do {
+                // The cache and "My repositories" need identity even with every alert disabled.
+                let account = try await self.verify(token: token, client: client)
+                try Task.checkCancellation()
+                self.verifiedToken = token
+                try self.restore(for: account, settings: settings)
+                guard settings.hasRepositoryAlerts else { return }
                 // Denied banner permission must not prevent the local unread feed.
                 var bannersAllowed = false
                 do {
@@ -74,22 +107,19 @@ final class RepositoryActivityMonitor {
                 }
                 catch { self.logger.error("Repository banners unavailable: \(error.localizedDescription, privacy: .public)") }
                 try Task.checkCancellation()
-                var account: GitHubAccount?
+                var schedule = ActivitySchedule(settings: settings)
                 while !Task.isCancelled {
                     var delay = max(60, settings.pollInterval)
                     do {
-                        if account == nil { account = try await self.client.account(token: token) }
-                        try Task.checkCancellation()
-                        guard let account else { return }
-                        let baseline = self.state?.accountID == account.id ? self.state : nil
-                        let snapshot = try await self.client.repositoryActivity(
+                        let baseline = self.state
+                        let snapshot = try await client.repositoryActivity(
                             token: token, account: account,
                             issuesSince: baseline?.issuesCheckedAt,
                             commentsSince: baseline?.commentsCheckedAt,
                             pullRequestsSince: baseline?.pullRequestsCheckedAt,
                             pullRequestCommentsSince: baseline?.pullRequestCommentsCheckedAt,
                             workflowFailuresSince: baseline?.workflowFailuresCheckedAt,
-                            settings: settings
+                            settings: settings, sources: schedule.due(at: client.clock.now())
                         )
                         try Task.checkCancellation()
                         for error in snapshot.workflowFailureErrors {
@@ -104,7 +134,8 @@ final class RepositoryActivityMonitor {
                             do { try await self.notifications.show(alert) }
                             catch { self.logger.error("Repository banner failed: \(error.localizedDescription, privacy: .public)") }
                         }
-                        delay = max(delay, snapshot.pollInterval)
+                        let budget = await client.budget(token: token)
+                        delay = schedule.finish(snapshot, at: client.clock.now(), budget: budget)
                     } catch is CancellationError { return }
                     catch {
                         guard !Task.isCancelled else { return }
@@ -114,12 +145,33 @@ final class RepositoryActivityMonitor {
                             delay = max(delay, error.retryAfter ?? 60)
                         }
                     }
-                    try await Task.sleep(for: .seconds(min(max(delay, 60), 86400)))
+                    try await client.clock.sleep(delay)
                 }
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
                 self.logger.error("Repository alerts could not start: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private func verify(token: String, client: GitHubClient) async throws -> GitHubAccount {
+        while true {
+            do {
+                return try await client.account(token: token)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                accountError = error
+                let failure = error as? GitHubError
+                if failure?.isUnauthorized == true {
+                    account = nil
+                    verifiedToken = nil
+                    state = nil
+                }
+                onChange?(state)
+                if failure?.isUnauthorized == true { throw error }
+                try await client.clock.sleep(max(60, failure?.retryAfter ?? 0))
             }
         }
     }

@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let activityMonitor: RepositoryActivityMonitor
     private var settings = Settings()
     private var token = ""
-    private var account: GitHubAccount?
+    private var pollingError: (any Error)?
     private(set) var statusItem: NSStatusItem!
     private var controlsMenu: NSMenu!
     private var markItem: NSMenuItem!
@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var favoritesItem: NSMenuItem!
     private var ownedItem: NSMenuItem!
     private var settingsWindow: SettingsWindowController?
-    private var pollingTask: Task<Void, Never>?
+    private(set) var pollingTask: Task<Void, Never>?
     private(set) var markingTask: Task<Void, Never>?
     private(set) var notificationReadTasks: [String: Task<Void, Never>] = [:]
     // Keep opened threads hidden until a poll started after their write completed.
@@ -42,11 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         client: GitHubClient = GitHubClient(),
         activityMonitor: RepositoryActivityMonitor = RepositoryActivityMonitor(),
         settings: Settings = Settings(),
+        token: String = "",
         openURL: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         self.client = client
         self.activityMonitor = activityMonitor
         self.settings = settings
+        self.token = token
         self.openURL = openURL
         super.init()
         activityMonitor.onChange = { [weak self] _ in
@@ -76,10 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil
         )
         if let startupError { showError(startupError) }
-        else {
-            restartPolling()
-            restartActivityMonitoring()
-        }
+        else { refresh() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -162,7 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let notifications = summary?.visibleNotifications ?? []
         let emptyMessage: String
         if token.isEmpty { emptyMessage = "Add a GitHub token in Settings" }
-        else if settings.filtersMode == .owned, account == nil { emptyMessage = "Loading your repositories…" }
+        else if let statusError { emptyMessage = statusError.localizedDescription }
+        else if settings.filtersMode == .owned, activityMonitor.account == nil { emptyMessage = "Loading your repositories…" }
         else if snapshot == nil { emptyMessage = "No notifications loaded" }
         else { emptyMessage = "No unread notifications" }
         return NotificationDropdown.make(
@@ -192,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do {
                     try await self.client.markRead(notificationID: notification.id, token: token)
                     try Task.checkCancellation()
-                    self.openedNotifications[notification.id] = Date()
+                    self.openedNotifications[notification.id] = self.client.clock.now()
                     self.notificationReadTasks[notification.id] = nil
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -239,57 +239,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.setAccessibilityLabel("GitHub Notify, \(title). \(tooltip)")
     }
 
-    private func restartPolling() {
+    func restartPolling(after initialDelay: TimeInterval = 0) {
         pollingTask?.cancel()
         guard !marking else { return }
+        refreshItem.isEnabled = !token.isEmpty
         guard !token.isEmpty else {
             snapshot = nil
             render()
-            refreshItem.isEnabled = false
-            tokenItem.isHidden = false
-            if summary?.count == 0 {
-                setStatus(title: "No token", tooltip: "Enter a GitHub token in Settings.", symbol: "bell.slash")
-            }
             return
         }
-        refreshItem.isEnabled = true
-        tokenItem.isHidden = !token.isEmpty
-        pollingTask = Task { [weak self] in
+        pollingTask = Task { [weak self, client, token] in
+            var delay = initialDelay
             while !Task.isCancelled {
+                if delay > 0 {
+                    do { try await client.clock.sleep(delay) }
+                    catch { return }
+                }
                 guard let self else { return }
-                var delay = self.settings.pollInterval
                 do {
-                    if self.settings.filtersMode == .owned, self.account == nil {
-                        let account = try await self.client.account(token: self.token)
-                        try Task.checkCancellation()
-                        self.account = account
-                    }
-                    let snapshot = try await self.client.notifications(token: self.token)
+                    let snapshot = try await client.notifications(token: token)
+                    let budget = await client.budget(token: token)
                     try Task.checkCancellation()
                     self.receive(snapshot)
-                    delay = max(delay, snapshot.pollInterval)
+                    delay = budget.delay(
+                        for: .notifications, settings: self.settings, hint: snapshot.pollInterval, requests: snapshot.requestCount
+                    )
                 } catch is CancellationError { return }
                 catch {
                     guard !Task.isCancelled else { return }
                     self.showError(error)
-                    if let error = error as? GitHubError {
-                        if error.isUnauthorized { return }
-                        delay = max(delay, error.retryAfter ?? 60)
-                    } else { delay = max(delay, 60) }
+                    let failure = error as? GitHubError
+                    if failure?.isUnauthorized == true { return }
+                    delay = max(self.settings.pollInterval, failure?.retryAfter ?? 60)
                 }
-                do {
-                    // Bound untrusted server delays and avoid integer overflow in sleep.
-                    try await Task.sleep(for: .seconds(min(max(delay, 10), 86400)))
-                } catch { return }
             }
         }
     }
 
-    private func restartActivityMonitoring() {
-        activityMonitor.start(token: token, settings: settings)
+    private var statusError: (any Error)? {
+        pollingError ?? (settings.filtersMode == .owned ? activityMonitor.accountError : nil)
     }
 
     func receive(_ snapshot: NotificationSnapshot) {
+        pollingError = nil
         openedNotifications = openedNotifications.filter { snapshot.checkedAt < $0.value }
         self.snapshot = snapshot
         render()
@@ -299,24 +291,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let notifications = (snapshot?.notifications ?? []).filter { openedNotifications[$0.id] == nil }
         let summary = NotificationSummary(
             notifications: notifications, activity: activityMonitor.state?.unreadEvents ?? [],
-            settings: settings, accountLogin: account?.login ?? activityMonitor.state?.accountLogin
+            settings: settings, accountLogin: activityMonitor.account?.login
         )
         self.summary = summary
         markItem.isEnabled = summary.count > 0 && !marking
-        tokenItem.isHidden = !token.isEmpty
+        tokenItem.isHidden = !token.isEmpty && (statusError as? GitHubError)?.isUnauthorized != true
+        if let statusError, summary.count == 0 {
+            setStatus(title: "Error", tooltip: statusError.localizedDescription, symbol: "exclamationmark.triangle")
+            return
+        }
+        if token.isEmpty, snapshot == nil, summary.count == 0 {
+            setStatus(title: "No token", tooltip: "Enter a GitHub token in Settings.", symbol: "bell.slash")
+            return
+        }
+        if summary.count == 0, snapshot == nil || (settings.filtersMode == .owned && activityMonitor.account == nil) {
+            let message = settings.filtersMode == .owned ? "Loading your repositories…" : "Loading notifications…"
+            setStatus(title: "", tooltip: message, symbol: "bell")
+            return
+        }
         let symbol = summary.count == 0 ? "bell" : summary.favoriteCount > 0 ? "bell.badge.fill" : "bell.fill"
-        setStatus(title: summary.count == 0 ? "" : summary.title, tooltip: summary.tooltip, symbol: symbol)
+        var tooltip = summary.tooltip
+        if let statusError { tooltip += "\nCould not load GitHub notifications: \(statusError.localizedDescription)" }
+        setStatus(title: summary.count == 0 ? "" : summary.title, tooltip: tooltip, symbol: symbol)
     }
 
     private func showError(_ error: any Error) {
         snapshot = nil
+        pollingError = error
         render()
-        if let error = error as? GitHubError, error.isUnauthorized { tokenItem.isHidden = false }
-        if let summary, summary.count > 0 {
-            statusItem.button?.toolTip = "\(summary.tooltip)\nCould not load GitHub notifications: \(error.localizedDescription)"
-            return
-        }
-        setStatus(title: "Error", tooltip: error.localizedDescription, symbol: "exclamationmark.triangle")
     }
 
     private func updateFilterChecks() {
@@ -333,12 +335,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings = updated
             updateFilterChecks()
             render()
-            if mode == .owned, account == nil {
-                if activityMonitor.state?.accountLogin == nil {
-                    setStatus(title: "", tooltip: "Loading your repositories…", symbol: "bell")
-                }
-                restartPolling()
-            }
         } catch { showError(error) }
     }
 
@@ -346,13 +342,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func filterFavorites() { setFilter(.favorite) }
     @objc private func filterOwned() { setFilter(.owned) }
     @objc private func refresh() {
+        activityMonitor.start(token: token, settings: settings, client: client)
         restartPolling()
-        restartActivityMonitoring()
     }
-    @objc private func wake() {
-        restartPolling()
-        restartActivityMonitoring()
-    }
+    @objc private func wake() { refresh() }
     @objc private func openNotifications() {
         NSWorkspace.shared.open(URL(string: "https://github.com/notifications?query=is%3Aunread")!)
     }
@@ -388,9 +381,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.marking = false
-                self.refreshItem.isEnabled = true
                 self.showError(error)
-                // Do not retry writes automatically after a partial failure.
+                // A partial write must never be replayed. Only resume the GET loop.
+                let retry = (error as? GitHubError)?.retryAfter ?? 60
+                self.restartPolling(after: max(self.settings.pollInterval, snapshot.pollInterval, retry))
             }
         }
     }
@@ -428,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.settings = updated
             self.token = token
-            self.account = nil
+            self.pollingError = nil
             self.startupError = nil
             self.snapshot = nil
             self.summary = nil
@@ -439,8 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.openedNotifications.removeAll()
             self.marking = false
             self.updateFilterChecks()
-            self.restartPolling()
-            self.restartActivityMonitoring()
+            self.refresh()
         }
         settingsWindow = window
         window.present()

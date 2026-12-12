@@ -129,13 +129,19 @@ public struct RepositoryActivitySnapshot: Sendable {
     public let stargazerErrors: [String]
     public let checkedAt: Date
     public let pollInterval: TimeInterval
+    // A skipped check is not an empty result and must not advance or reset its baseline.
+    public let sources: Set<PollSource>
+    public let deferredSources: Set<PollSource>
+    public let requestCounts: [PollSource: Int]
 
     public init(
         account: GitHubAccount, repositories: [OwnedRepository], issues: [RepositoryIssue],
         comments: [IssueCommentActivity] = [], workflowRuns: [RepositoryWorkflowRun] = [],
         workflowFailureErrors: [String] = [],
         stargazers: [String: [GitHubAccount]] = [:], stargazerErrors: [String] = [],
-        checkedAt: Date, pollInterval: TimeInterval
+        checkedAt: Date, pollInterval: TimeInterval,
+        sources: Set<PollSource> = PollSource.repository, deferredSources: Set<PollSource> = [],
+        requestCounts: [PollSource: Int] = [:]
     ) {
         self.account = account
         self.repositories = repositories
@@ -147,6 +153,9 @@ public struct RepositoryActivitySnapshot: Sendable {
         self.stargazerErrors = stargazerErrors
         self.checkedAt = checkedAt
         self.pollInterval = pollInterval
+        self.sources = sources.subtracting(deferredSources)
+        self.deferredSources = deferredSources
+        self.requestCounts = requestCounts
     }
 }
 
@@ -237,15 +246,18 @@ public struct RepositoryActivityState: Codable, Sendable {
     }
 
     // Whether a delivered banner belongs to a dismissed unread row. A CI row stands for
-    // every attempt of its run, and each attempt may have posted its own banner.
+    // its attempt and earlier attempts. A newer retry may arrive while removing banners.
     public static func banner(_ bannerID: String, matchesDismissed ids: Set<String>) -> Bool {
         if ids.contains(bannerID) { return true }
         guard let banner = workflowAttempt(bannerID) else { return false }
-        return ids.contains { workflowAttempt($0)?.run == banner.run }
+        return ids.contains {
+            guard let dismissed = workflowAttempt($0) else { return false }
+            return dismissed.run == banner.run && banner.attempt <= dismissed.attempt
+        }
     }
 
     public mutating func dismiss(_ ids: Set<String>) {
-        unreadActivity = unreadEvents.filter { !ids.contains($0.id) }
+        unreadActivity = unreadEvents.filter { !Self.banner($0.id, matchesDismissed: ids) }
     }
 
     public mutating func configure(_ settings: Settings) {
@@ -265,8 +277,9 @@ public struct RepositoryActivityState: Codable, Sendable {
     public mutating func alerts(for snapshot: RepositoryActivitySnapshot, settings: Settings) -> [RepositoryToast] {
         guard accountID == snapshot.account.id else { return [] }
         accountLogin = snapshot.account.login
+        configure(settings)
         var alerts: [RepositoryToast] = []
-        if settings.notifyStars {
+        if settings.notifyStars && snapshot.sources.contains(.stars) {
             var updated: [String: [GitHubAccount]] = [:]
             var visited = Set<String>()
             for repository in snapshot.repositories where snapshot.account.owns(repository.fullName) {
@@ -279,6 +292,10 @@ public struct RepositoryActivityState: Codable, Sendable {
                 }
                 var seen = Set<Int>()
                 let users = current.filter { seen.insert($0.id).inserted }.sorted { $0.id < $1.id }
+                guard users.count == repository.stargazersCount else {
+                    updated[key] = stargazers?[key]
+                    continue
+                }
                 updated[key] = users
                 guard let previous = stargazers?[key],
                        let url = Self.repositoryURL(repository.fullName)?.appendingPathComponent("stargazers") else { continue }
@@ -298,9 +315,10 @@ public struct RepositoryActivityState: Codable, Sendable {
                 }
             }
             stargazers = updated
-        } else { stargazers = nil }
+        }
 
-        if settings.notifyForks {
+        let activity = snapshot.sources.contains(.activity)
+        if activity && settings.notifyForks {
             var updated: [String: Int] = [:]
             for repository in snapshot.repositories where snapshot.account.owns(repository.fullName) {
                 let key = String(repository.id)
@@ -315,9 +333,9 @@ public struct RepositoryActivityState: Codable, Sendable {
                 ))
             }
             forkCounts = updated
-        } else { forkCounts = nil }
+        }
 
-        if settings.notifyIssues {
+        if activity && settings.notifyIssues {
             if let startedAt = issuesStartedAt {
                 for issue in snapshot.issues.sorted(by: { $0.id < $1.id }) {
                     let name = issue.repository.fullName
@@ -337,13 +355,9 @@ public struct RepositoryActivityState: Codable, Sendable {
             let cutoff = snapshot.checkedAt.addingTimeInterval(-120)
             seenIssues = seenIssues.filter { $0.value >= cutoff }
             issuesCheckedAt = snapshot.checkedAt
-        } else {
-            issuesStartedAt = nil
-            issuesCheckedAt = nil
-            seenIssues = [:]
         }
 
-        if settings.notifyPullRequests {
+        if activity && settings.notifyPullRequests {
             if var state = pullRequestState {
                 for issue in snapshot.issues.sorted(by: { $0.id < $1.id }) where issue.isPullRequest {
                     let key = String(issue.id)
@@ -359,15 +373,15 @@ public struct RepositoryActivityState: Codable, Sendable {
                 state.finish(at: snapshot.checkedAt)
                 pullRequestState = state
             } else { pullRequestState = ActivityState(startedAt: snapshot.checkedAt, checkedAt: snapshot.checkedAt) }
-        } else { pullRequestState = nil }
+        }
 
-        if settings.notifyIssueComments {
+        if activity && settings.notifyIssueComments {
             alerts += Self.commentAlerts(for: snapshot, state: &commentState, pullRequest: false)
-        } else { commentState = nil }
-        if settings.notifyPullRequestComments {
+        }
+        if activity && settings.notifyPullRequestComments {
             alerts += Self.commentAlerts(for: snapshot, state: &pullRequestCommentState, pullRequest: true)
-        } else { pullRequestCommentState = nil }
-        if settings.notifyWorkflowFailures {
+        }
+        if snapshot.sources.contains(.ci) && settings.notifyWorkflowFailures {
             if var state = workflowFailureState {
                 let oldestStart = snapshot.checkedAt.addingTimeInterval(-Self.workflowAttemptLifetime)
                 // An unread row means the attempt was already delivered, and an attempt cannot fail twice.
@@ -403,7 +417,7 @@ public struct RepositoryActivityState: Codable, Sendable {
                 if snapshot.workflowFailureErrors.isEmpty { state.checkedAt = snapshot.checkedAt }
                 workflowFailureState = state
             } else { workflowFailureState = ActivityState(startedAt: snapshot.checkedAt, checkedAt: snapshot.checkedAt) }
-        } else { workflowFailureState = nil }
+        }
         var seen = Set(unreadEvents.map(\.id))
         unreadActivity = Self.coalescedUnreadEvents(unreadEvents + alerts.filter { seen.insert($0.id).inserted })
         return alerts

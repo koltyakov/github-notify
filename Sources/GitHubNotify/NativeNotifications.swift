@@ -45,7 +45,6 @@ final class NativeNotifications: NSObject, UNUserNotificationCenterDelegate {
         content.body = toast.body
         content.threadIdentifier = toast.repository
         content.userInfo = ["url": toast.url.absoluteString]
-        // Like Varro, banners are silent and open their target when clicked.
         content.sound = nil
         try await submit(id: toast.id, content: content)
     }

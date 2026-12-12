@@ -6,6 +6,8 @@ import ServiceManagement
 final class SettingsWindowController: NSWindowController {
     private let tokenField = NSSecureTextField()
     private let frequency = NSPopUpButton()
+    private let ciFrequency = NSPopUpButton()
+    private let starFrequency = NSPopUpButton()
     private let favorites = NSTextView()
     private let autoStart = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let notifyStars = NSButton(checkboxWithTitle: "Stars and unstars", target: nil, action: nil)
@@ -34,14 +36,22 @@ final class SettingsWindowController: NSWindowController {
         tokenField.stringValue = token
         tokenField.placeholderString = "GitHub personal access token"
         tokenField.setAccessibilityLabel("GitHub personal access token")
-        frequency.addItems(withTitles: ["High, every 10 seconds", "Medium, every 30 seconds", "Low, every 2 minutes"])
+        frequency.addItems(withTitles: ["10 seconds", "30 seconds", "2 minutes"])
         if let index = intervals.firstIndex(of: settings.updateFrequency) {
             frequency.selectItem(at: index)
         } else {
             frequency.addItem(withTitle: "Custom, \(settings.updateFrequency)")
             frequency.selectItem(at: intervals.count)
         }
-        frequency.setAccessibilityLabel("Update frequency")
+        frequency.setAccessibilityLabel("Notification frequency")
+        configureMinutes(ciFrequency, selected: settings.ciPollMinutes, label: "CI failure frequency")
+        configureMinutes(starFrequency, selected: settings.starPollMinutes, label: "Stargazer frequency")
+        let frequencies = NSGridView(views: [
+            [label("Notifications"), label("CI failures"), label("Stars")],
+            [frequency, ciFrequency, starFrequency],
+        ])
+        frequencies.columnSpacing = 20
+        frequencies.rowSpacing = 4
         favorites.isEditable = true
         favorites.isSelectable = true
         favorites.isRichText = false
@@ -94,10 +104,10 @@ final class SettingsWindowController: NSWindowController {
         let stack = NSStackView(views: [
             label("GitHub token"), tokenField,
             hint("Use a classic personal access token with notifications and repo scopes. Stored in the login Keychain by a stable signed helper. After upgrading from older builds, paste the token once and save."),
-            label("Update frequency"), frequency,
-            hint("GitHub's minimum polling interval takes precedence to avoid rate limits."),
+            frequencies,
+            hint("CI and stars never check faster than notifications. Checks slow down when GitHub requests it or API quota runs low."),
             label("Favorite repositories"), favoritesScroll,
-            hint("Separate repository names, wildcard patterns, or regular expressions with commas or newlines. Examples: owner/* or org/project-*"),
+            hint("Separate exact names (owner/repo), wildcards (owner/*), or regular expressions (regex:^org/) with commas or newlines."),
             label("Desktop notifications"), alertOptions,
             hint("Silent banners for your repositories. CI failures cover GitHub Actions. Use Filter mode > My repositories to also limit the menu count. Stars and forks report net changes between checks. Private repositories require the repo token scope."),
             notificationSettings,
@@ -136,6 +146,16 @@ final class SettingsWindowController: NSWindowController {
         return field
     }
 
+    private func configureMinutes(_ button: NSPopUpButton, selected: Int, label: String) {
+        let minutes = min(max(selected, 1), 1440)
+        for value in Set([1, 2, 5, 10, 15, 30, 60, minutes]).sorted() {
+            button.addItem(withTitle: value == 1 ? "1 minute" : "\(value) minutes")
+            button.lastItem?.tag = value
+        }
+        button.selectItem(withTag: minutes)
+        button.setAccessibilityLabel(label)
+    }
+
     private func hint(_ text: String) -> NSTextField {
         let field = NSTextField(wrappingLabelWithString: text)
         field.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -156,6 +176,8 @@ final class SettingsWindowController: NSWindowController {
         if frequency.indexOfSelectedItem < intervals.count {
             updated.updateFrequency = intervals[frequency.indexOfSelectedItem]
         }
+        updated.ciPollMinutes = ciFrequency.selectedTag()
+        updated.starPollMinutes = starFrequency.selectedTag()
         updated.autoStart = autoStart.state == .on
         updated.notifyStars = notifyStars.state == .on
         updated.notifyIssues = notifyIssues.state == .on

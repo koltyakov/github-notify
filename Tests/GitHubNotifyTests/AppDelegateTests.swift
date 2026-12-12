@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+import os
 @testable import GitHubNotify
 @testable import GitHubNotifyCore
 
@@ -33,6 +34,8 @@ private actor NotificationReadTransport: HTTPTransport {
 }
 
 final class AppDelegateTests: XCTestCase {
+    private let owner = GitHubAccount(id: 1, login: "owner")
+
     private func event(_ id: String = "1", repository: String = "owner/repo") -> RepositoryToast {
         RepositoryToast(
             id: id, repository: repository, title: "CI pipeline failed", body: "Build on main, run #1",
@@ -177,11 +180,11 @@ final class AppDelegateTests: XCTestCase {
         let (monitor, store) = try activityMonitor([event()])
         var openedURLs: [URL] = []
         let delegate = AppDelegate(
-            client: GitHubClient(transport: transport), activityMonitor: monitor, openURL: { openedURLs.append($0) }
+            client: GitHubClient(transport: transport), activityMonitor: monitor, token: "test", openURL: { openedURLs.append($0) }
         )
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         XCTAssertEqual(delegate.statusItem.button?.title, " 1")
         let menu = delegate.notificationsMenu()
         XCTAssertEqual(menu.items[0].title, "owner/repo (1)")
@@ -194,7 +197,7 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertTrue(delegate.notificationReadTasks.isEmpty)
         let requests = await transport.receivedRequests()
         XCTAssertTrue(requests.isEmpty)
-        try monitor.restore()
+        try monitor.restore(for: owner)
         XCTAssertFalse(delegate.notificationsMenu().items.contains { $0.representedObject is RepositoryToast })
     }
 
@@ -210,10 +213,10 @@ final class AppDelegateTests: XCTestCase {
         }
         let (monitor, store) = try activityMonitor(events)
         var openedURLs: [URL] = []
-        let delegate = AppDelegate(activityMonitor: monitor, openURL: { openedURLs.append($0) })
+        let delegate = AppDelegate(activityMonitor: monitor, token: "test", openURL: { openedURLs.append($0) })
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         XCTAssertEqual(delegate.statusItem.button?.title, " 1")
         let menu = delegate.notificationsMenu()
         XCTAssertEqual(menu.items.count, 2)
@@ -223,7 +226,7 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertEqual(openedURLs, [events[1].url])
         XCTAssertEqual(delegate.statusItem.button?.title, "")
         XCTAssertTrue(try XCTUnwrap(store.load()).unreadEvents.isEmpty)
-        try monitor.restore()
+        try monitor.restore(for: owner)
         XCTAssertFalse(delegate.notificationsMenu().items.contains { $0.representedObject is RepositoryToast })
     }
 
@@ -235,7 +238,7 @@ final class AppDelegateTests: XCTestCase {
         let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, openURL: { _ in })
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         delegate.receive(try snapshot(["1"]))
         XCTAssertEqual(delegate.statusItem.button?.title, " 2")
         let menu = delegate.notificationsMenu()
@@ -258,7 +261,7 @@ final class AppDelegateTests: XCTestCase {
         let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, openURL: { _ in })
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         delegate.receive(try snapshot(["1"]))
         delegate.notificationsMenu().performActionForItem(at: 1)
         XCTAssertEqual(delegate.statusItem.button?.title, " 1")
@@ -280,7 +283,7 @@ final class AppDelegateTests: XCTestCase {
         let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, openURL: { _ in })
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         delegate.receive(try snapshot(["1"]))
         delegate.notificationsMenu().performActionForItem(at: 1)
         let task = try XCTUnwrap(delegate.notificationReadTasks["1"])
@@ -303,10 +306,10 @@ final class AppDelegateTests: XCTestCase {
         var settings = Settings()
         settings.filtersMode = .favorite
         settings.favoriteRepos = ["^owner/repo$"]
-        let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, settings: settings)
+        let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, settings: settings, token: "test")
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         XCTAssertEqual(delegate.statusItem.button?.title, " 1")
         delegate.markRead()
         XCTAssertEqual(delegate.statusItem.button?.title, "")
@@ -325,7 +328,7 @@ final class AppDelegateTests: XCTestCase {
         let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor)
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         let snapshot = try snapshot(["1"])
         delegate.receive(snapshot)
         delegate.markRead()
@@ -344,8 +347,9 @@ final class AppDelegateTests: XCTestCase {
         try monitor.receive(RepositoryActivitySnapshot(
             account: account, repositories: [repository], issues: [], stargazers: ["10": []], checkedAt: start, pollInterval: 60
         ), settings: Settings())
+        let starred = OwnedRepository(id: 10, fullName: "owner/local-only", stargazersCount: 1)
         try monitor.receive(RepositoryActivitySnapshot(
-            account: account, repositories: [repository], issues: [],
+            account: account, repositories: [starred], issues: [],
             stargazers: ["10": [GitHubAccount(id: 2, login: "someone")]],
             checkedAt: start.addingTimeInterval(60), pollInterval: 60
         ), settings: Settings())
@@ -365,7 +369,7 @@ final class AppDelegateTests: XCTestCase {
         let delegate = AppDelegate(client: GitHubClient(transport: transport), activityMonitor: monitor, openURL: { _ in })
         delegate.buildMenu()
         defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
-        try monitor.restore()
+        try monitor.restore(for: owner)
         try FileManager.default.removeItem(at: store.url)
         try FileManager.default.createDirectory(at: store.url, withIntermediateDirectories: false)
         delegate.notificationsMenu().performActionForItem(at: 1)
@@ -374,5 +378,79 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertTrue(delegate.statusItem.button?.toolTip?.contains("Could not dismiss activity") == true)
         let requests = await transport.receivedRequests()
         XCTAssertTrue(requests.isEmpty)
+    }
+
+    @MainActor
+    func testPartialBulkFailureResumesOnlyReadsAfterBackoff() async throws {
+        _ = NSApplication.shared
+        for (status, retry, expectedDelay) in [(429, "180", 180.0), (500, nil, 60.0)] {
+            let transport = PollingTransport([
+                .init(status: 205),
+                .init(status: status, headers: retry.map { ["Retry-After": $0] } ?? [:]),
+                .init(headers: ["X-Poll-Interval": "90"], body: #"[{"id":"2","repository":{"full_name":"owner/b"}}]"#),
+            ])
+            let time = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+            let sleeps = OSAllocatedUnfairLock(initialState: [TimeInterval]())
+            let clock = PollClock(now: { time.withLock { $0 } }, sleep: { delay in
+                let count = sleeps.withLock { $0.append(delay); return $0.count }
+                if count > 1 { throw CancellationError() }
+                time.withLock { $0.addTimeInterval(delay) }
+            })
+            let delegate = AppDelegate(client: GitHubClient(transport: transport, clock: clock), token: "test")
+            delegate.buildMenu()
+            defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
+            let threads = ["a", "b", "c"].enumerated().map {
+                GitHubNotification(id: String($0.offset + 1), repository: .init(fullName: "owner/\($0.element)"))
+            }
+            delegate.receive(NotificationSnapshot(notifications: threads, checkedAt: clock.now(), pollInterval: 60))
+            delegate.markRead()
+            let marking = try XCTUnwrap(delegate.markingTask)
+            await marking.value
+            let polling = try XCTUnwrap(delegate.pollingTask)
+            await polling.value
+            let requests = await transport.requests
+            XCTAssertEqual(requests.map(\.httpMethod), ["PUT", "PUT", "GET"])
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/repos/owner/a/notifications", "/repos/owner/b/notifications", "/notifications"])
+            XCTAssertEqual(sleeps.withLock { $0 }, [expectedDelay, 90])
+            XCTAssertEqual(delegate.statusItem.button?.toolTip, "owner/b (1)")
+        }
+    }
+
+    @MainActor
+    func testPollingErrorSurvivesActivityUpdatesAndDismissalUntilSuccessfulPoll() async throws {
+        _ = NSApplication.shared
+        let transport = PollingTransport([.init(status: 500), .init()])
+        let client = GitHubClient(transport: transport, clock: PollClock(sleep: { _ in throw CancellationError() }))
+        let (monitor, _) = try activityMonitor([event()])
+        let delegate = AppDelegate(client: client, activityMonitor: monitor, token: "test")
+        delegate.buildMenu()
+        defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
+        delegate.restartPolling()
+        await delegate.pollingTask?.value
+        let message = GitHubError.http(status: 500, retryAfter: nil).localizedDescription
+        XCTAssertEqual(delegate.statusItem.button?.toolTip, message)
+        try monitor.restore(for: owner)
+        XCTAssertEqual(delegate.statusItem.button?.title, " 1")
+        XCTAssertTrue(delegate.statusItem.button?.toolTip?.contains(message) == true)
+        try monitor.dismiss(["1"])
+        XCTAssertEqual(delegate.statusItem.button?.toolTip, message)
+        XCTAssertEqual(delegate.statusItem.button?.title, " Error")
+        delegate.restartPolling()
+        await delegate.pollingTask?.value
+        XCTAssertEqual(delegate.statusItem.button?.toolTip, "No unread notifications")
+    }
+
+    @MainActor
+    func testMissingTokenSurvivesEmptyActivityCallback() throws {
+        _ = NSApplication.shared
+        let (monitor, _) = try activityMonitor([event()])
+        let delegate = AppDelegate(activityMonitor: monitor)
+        delegate.buildMenu()
+        defer { NSStatusBar.system.removeStatusItem(delegate.statusItem) }
+        delegate.restartPolling()
+        monitor.start(token: "", settings: Settings(), client: GitHubClient(transport: PollingTransport([])))
+        XCTAssertEqual(delegate.statusItem.button?.title, " No token")
+        XCTAssertEqual(delegate.statusItem.button?.toolTip, "Enter a GitHub token in Settings.")
+        XCTAssertFalse(delegate.notificationsMenu().items.contains { $0.representedObject is RepositoryToast })
     }
 }

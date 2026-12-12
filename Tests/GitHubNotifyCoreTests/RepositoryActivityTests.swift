@@ -63,9 +63,21 @@ final class RepositoryActivityTests: XCTestCase {
         // One unread CI row stands for every attempt banner of its run.
         XCTAssertTrue(RepositoryActivityState.banner("workflow-failure-300-1", matchesDismissed: dismissed))
         XCTAssertTrue(RepositoryActivityState.banner("workflow-failure-300-2", matchesDismissed: dismissed))
+        XCTAssertFalse(RepositoryActivityState.banner("workflow-failure-300-3", matchesDismissed: dismissed))
         XCTAssertFalse(RepositoryActivityState.banner("workflow-failure-301-1", matchesDismissed: dismissed))
         XCTAssertFalse(RepositoryActivityState.banner("workflow-failure-3000-1", matchesDismissed: dismissed))
         XCTAssertFalse(RepositoryActivityState.banner("test-workflow-failure-300-1", matchesDismissed: dismissed))
+    }
+
+    func testOpeningAnOlderAttemptDoesNotDismissTheNewerUnreadRetry() throws {
+        var state = RepositoryActivityState(accountID: account.id)
+        _ = state.alerts(for: snapshot(), settings: Settings())
+        let attempts = try [workflowRun(attempt: 1), workflowRun(attempt: 2)]
+        _ = state.alerts(for: snapshot(workflowRuns: attempts, after: 60), settings: Settings())
+        state.dismiss(["workflow-failure-300-1"])
+        XCTAssertEqual(state.unreadEvents.map(\.id), ["workflow-failure-300-2"])
+        state.dismiss(["workflow-failure-300-2"])
+        XCTAssertTrue(state.unreadEvents.isEmpty)
     }
 
     func testUnreadActivityPersistsAndDismissalDoesNotReplayOrResetCheckpoints() throws {
@@ -195,7 +207,7 @@ final class RepositoryActivityTests: XCTestCase {
         _ = state.alerts(for: snapshot(), settings: Settings())
         let next = RepositoryActivitySnapshot(
             account: account,
-            repositories: [repository(11, name: "owner/renamed"), repository(500, id: 20, name: "owner/new")],
+            repositories: [repository(11, name: "owner/renamed"), repository(1, id: 20, name: "owner/new")],
             issues: [], stargazers: ["10": snapshot(11).stargazers["10"]!, "20": [GitHubAccount(id: 2, login: "alice")]],
             checkedAt: start.addingTimeInterval(60), pollInterval: 60
         )

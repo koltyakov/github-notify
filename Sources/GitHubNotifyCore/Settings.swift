@@ -6,6 +6,8 @@ public enum FilterMode: String, Codable, Sendable {
 
 public struct Settings: Codable, Equatable, Sendable {
     public var updateFrequency: String = "30s"
+    public var ciPollMinutes = 5
+    public var starPollMinutes = 10
     public var favoriteRepos: [String] = []
     public var filtersMode: FilterMode = .all
     public var autoStart = false
@@ -24,13 +26,16 @@ public struct Settings: Codable, Equatable, Sendable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case updateFrequency, favoriteRepos, filtersMode, autoStart, notifyStars, notifyIssues, notifyIssueComments
+        case updateFrequency, ciPollMinutes, starPollMinutes, favoriteRepos, filtersMode, autoStart
+        case notifyStars, notifyIssues, notifyIssueComments
         case notifyForks, notifyPullRequests, notifyPullRequestComments, notifyWorkflowFailures
     }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         updateFrequency = try values.decodeIfPresent(String.self, forKey: .updateFrequency) ?? "30s"
+        ciPollMinutes = try values.decodeIfPresent(Int.self, forKey: .ciPollMinutes) ?? ciPollMinutes
+        starPollMinutes = try values.decodeIfPresent(Int.self, forKey: .starPollMinutes) ?? starPollMinutes
         favoriteRepos = try values.decodeIfPresent([String].self, forKey: .favoriteRepos) ?? []
         let mode = try values.decodeIfPresent(String.self, forKey: .filtersMode)
         filtersMode = mode.flatMap(FilterMode.init(rawValue:)) ?? .all
@@ -77,20 +82,46 @@ public struct Settings: Codable, Equatable, Sendable {
     }
 
     static func favoriteExpression(for pattern: String) throws -> NSRegularExpression {
-        // Treat simple wildcard entries as globs, but preserve explicit regex syntax.
+        // Keep existing regex preferences, including unanchored `owner/repo.*`.
+        // The prefix disambiguates expressions which also look like a literal name or glob.
+        if pattern.hasPrefix("regex:") {
+            let expression = String(pattern.dropFirst("regex:".count))
+            guard !expression.isEmpty else { throw SettingsError.invalidPattern(pattern) }
+            return try NSRegularExpression(pattern: expression)
+        }
         let regexSyntax = CharacterSet(charactersIn: #"^$[](){}\|+?"#)
-        if pattern.contains("*"), !pattern.contains(".*"), pattern.rangeOfCharacter(from: regexSyntax) == nil {
+        let isName = pattern.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil
+        let isGlob = pattern.contains("*") && !pattern.contains(".*") && pattern.rangeOfCharacter(from: regexSyntax) == nil
+        if isName || isGlob {
             let expression = pattern.components(separatedBy: "*")
                 .map { NSRegularExpression.escapedPattern(for: $0) }
                 .joined(separator: ".*")
-            return try NSRegularExpression(pattern: "^\(expression)$")
+            return try NSRegularExpression(pattern: "^\(expression)$", options: .caseInsensitive)
         }
         return try NSRegularExpression(pattern: pattern)
     }
 
     public static func parseFavorites(_ text: String) -> [String] {
         var seen = Set<String>()
-        return text.components(separatedBy: CharacterSet(charactersIn: ",;\n"))
+        // Preserve separators inside regex quantifiers and character classes on settings round trips.
+        var escaped = false
+        var closing: Character?
+        return text.split { character in
+            if character.isNewline {
+                escaped = false
+                closing = nil
+                return true
+            }
+            if escaped { escaped = false; return false }
+            if character == "\\" { escaped = true; return false }
+            if let end = closing {
+                if character == end { closing = nil }
+                return false
+            }
+            if character == "{" { closing = "}" }
+            if character == "[" { closing = "]" }
+            return character == "," || character == ";"
+        }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }

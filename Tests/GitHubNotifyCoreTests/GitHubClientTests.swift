@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import GitHubNotifyCore
 
-private actor MockTransport: HTTPTransport {
+actor MockTransport: HTTPTransport {
     struct Reply: Sendable {
         var status = 200
         var headers: [String: String] = [:]
@@ -185,15 +185,15 @@ final class GitHubClientTests: XCTestCase {
         let transport = MockTransport([
             .init(body: #"{"id":1,"login":"owner"}"#),
             .init(headers: ["X-Poll-Interval": "120", "Link": "<https://api.github.com/user/repos?page=2>; rel=\"next\""],
-                  body: #"[{"id":10,"full_name":"owner/one","stargazers_count":3}]"#),
-            .init(body: #"[{"id":20,"full_name":"owner/two","stargazers_count":8}]"#),
+                  body: #"[{"id":10,"full_name":"owner/one","stargazers_count":1}]"#),
+            .init(body: #"[{"id":20,"full_name":"owner/two","stargazers_count":2}]"#),
             .init(body: #"[{"id":2,"login":"alice"}]"#),
-            .init(body: #"[{"id":3,"login":"bob"}]"#),
+            .init(body: #"[{"id":3,"login":"bob"},{"id":4,"login":"carol"}]"#),
         ])
         let client = GitHubClient(transport: transport)
         let account = try await client.account(token: "test")
         let snapshot = try await client.repositoryActivity(token: "test", account: account, issuesSince: nil, settings: Settings())
-        XCTAssertEqual(snapshot.repositories.map(\.stargazersCount), [3, 8])
+        XCTAssertEqual(snapshot.repositories.map(\.stargazersCount), [1, 2])
         XCTAssertEqual(snapshot.pollInterval, 120)
         XCTAssertTrue(snapshot.issues.isEmpty)
         XCTAssertEqual(snapshot.stargazers["10"]?.first?.login, "alice")
@@ -249,6 +249,27 @@ final class GitHubClientTests: XCTestCase {
             XCTAssertEqual(result.stargazerErrors.count, 1)
             let requests = await transport.requests
             XCTAssertEqual(requests.count, 4)
+        }
+    }
+
+    func testInconsistentUniqueStargazerCountKeepsLastCompleteBaseline() async throws {
+        let repositories = MockTransport.Reply(body: #"[{"id":10,"full_name":"owner/repo","stargazers_count":2}]"#)
+        let complete = MockTransport.Reply(body: #"[{"id":2,"login":"alice"},{"id":3,"login":"bob"}]"#)
+        let transport = MockTransport([
+            repositories, complete,
+            repositories, .init(body: #"[{"id":2,"login":"alice"}]"#),
+            repositories, .init(body: #"[{"id":2,"login":"alice"},{"id":2,"login":"alice"}]"#),
+            repositories, .init(body: #"[{"id":2,"login":"alice"},{"id":3,"login":"bob"},{"id":4,"login":"c"}]"#),
+            repositories, complete,
+        ])
+        let client = GitHubClient(transport: transport)
+        let owner = GitHubAccount(id: 1, login: "owner")
+        var state = RepositoryActivityState(accountID: owner.id)
+        for expectedErrors in [0, 1, 1, 1, 0] {
+            let snapshot = try await client.repositoryActivity(token: "test", account: owner, issuesSince: nil, settings: Settings())
+            XCTAssertEqual(snapshot.stargazerErrors.count, expectedErrors)
+            XCTAssertTrue(state.alerts(for: snapshot, settings: Settings()).isEmpty)
+            XCTAssertEqual(state.stargazers?["10"]?.map(\.id), [2, 3])
         }
     }
 

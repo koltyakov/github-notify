@@ -50,6 +50,27 @@ final class NotificationSummaryTests: XCTestCase {
         XCTAssertEqual(summary.title, "0")
     }
 
+    func testLiteralFavoriteOnlySelectsThatRepositoryForBulkRead() throws {
+        var settings = Settings()
+        settings.filtersMode = .favorite
+        settings.favoriteRepos = ["org/api.v1"]
+        let threads = try notifications(["Org/api.v1", "org/api.v1-old", "otherorg/api.v1", "org/apiXv1"])
+        let summary = NotificationSummary(notifications: threads, settings: settings)
+        XCTAssertEqual(summary.visibleNotifications.map(\.repository.fullName), ["Org/api.v1"])
+        XCTAssertEqual(summary.visibleRepositories, ["Org/api.v1": 1])
+    }
+
+    func testSavedRegexAndGlobPreferencesRemainDistinctFromLiteralNames() throws {
+        let json = #"{"filtersMode":"favorite","favoriteRepos":["^foo/(one|two)$","bar/repo.*","baz/api.v*","regex:org/api.v1"]}"#
+        let settings = try JSONDecoder().decode(Settings.self, from: Data(json.utf8))
+        try settings.validate()
+        let threads = try notifications(["foo/one", "foo/ones", "bar/repository", "baz/api.v2", "baz/apiXv2", "org/apiXv1"])
+        let summary = NotificationSummary(notifications: threads, settings: settings)
+        XCTAssertEqual(summary.visibleNotifications.map(\.repository.fullName), [
+            "foo/one", "bar/repository", "baz/api.v2", "org/apiXv1",
+        ])
+    }
+
     func testWildcardFavoritesMatchOwnersAndRepositoryPrefixes() throws {
         var settings = Settings()
         settings.favoriteRepos = ["owner/*", "org/project-*"]
