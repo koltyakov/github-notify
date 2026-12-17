@@ -101,7 +101,8 @@ final class AppDelegateTests: XCTestCase {
 
         XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://github.com/owner/repo"])
         XCTAssertEqual(delegate.statusItem.button?.title, "")
-        XCTAssertEqual(delegate.statusItem.button?.toolTip, "No unread notifications")
+        XCTAssertNil(delegate.statusItem.button?.toolTip)
+        XCTAssertEqual(delegate.statusItem.button?.accessibilityLabel(), "GitHub Notify. No unread notifications")
         XCTAssertEqual(delegate.statusItem.button?.image?.accessibilityDescription, "bell")
         XCTAssertFalse(delegate.notificationsMenu().items.contains { $0.representedObject is GitHubNotification })
         let task = try XCTUnwrap(delegate.notificationReadTasks["1"])
@@ -121,6 +122,7 @@ final class AppDelegateTests: XCTestCase {
         delegate.receive(try snapshot([], checkedAt: Date().addingTimeInterval(1)))
         delegate.receive(try snapshot(["1"], checkedAt: Date().addingTimeInterval(2)))
         XCTAssertEqual(delegate.statusItem.button?.title, " 1")
+        XCTAssertEqual(delegate.statusItem.button?.toolTip, "owner/repo (1)")
     }
 
     @MainActor
@@ -437,7 +439,8 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertEqual(delegate.statusItem.button?.title, " Error")
         delegate.restartPolling()
         await delegate.pollingTask?.value
-        XCTAssertEqual(delegate.statusItem.button?.toolTip, "No unread notifications")
+        XCTAssertNil(delegate.statusItem.button?.toolTip)
+        XCTAssertEqual(delegate.notificationsMenu().items.first?.title, "No unread notifications")
     }
 
     @MainActor

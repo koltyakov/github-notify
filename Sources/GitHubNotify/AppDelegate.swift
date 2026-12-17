@@ -130,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         updateFilterChecks()
-        setStatus(title: "", tooltip: "Loading notifications…", symbol: "bell")
+        setStatus(title: "", message: "Loading notifications…", symbol: "bell")
     }
 
     private func item(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
@@ -206,11 +206,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openURL(url)
     }
 
-    private func setStatus(title: String, tooltip: String, symbol: String) {
+    private func setStatus(title: String, message: String, symbol: String, showTooltip: Bool = true) {
         guard let button = statusItem.button else { return }
         let displayTitle = title.isEmpty ? "" : " \(title)"
         if button.title != displayTitle { button.title = displayTitle }
-        button.toolTip = tooltip
+        let tooltip = showTooltip ? message : nil
+        if button.toolTip != tooltip { button.toolTip = tooltip }
         if button.image?.accessibilityDescription != symbol {
             let image: NSImage?
             if let cached = statusImages[symbol] {
@@ -236,7 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             button.image = image
         }
-        button.setAccessibilityLabel("GitHub Notify, \(title). \(tooltip)")
+        let label = title.isEmpty ? "GitHub Notify" : "GitHub Notify, \(title)"
+        button.setAccessibilityLabel("\(label). \(message)")
     }
 
     func restartPolling(after initialDelay: TimeInterval = 0) {
@@ -297,22 +299,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         markItem.isEnabled = summary.count > 0 && !marking
         tokenItem.isHidden = !token.isEmpty && (statusError as? GitHubError)?.isUnauthorized != true
         if let statusError, summary.count == 0 {
-            setStatus(title: "Error", tooltip: statusError.localizedDescription, symbol: "exclamationmark.triangle")
+            setStatus(title: "Error", message: statusError.localizedDescription, symbol: "exclamationmark.triangle")
             return
         }
         if token.isEmpty, snapshot == nil, summary.count == 0 {
-            setStatus(title: "No token", tooltip: "Enter a GitHub token in Settings.", symbol: "bell.slash")
+            setStatus(title: "No token", message: "Enter a GitHub token in Settings.", symbol: "bell.slash")
             return
         }
         if summary.count == 0, snapshot == nil || (settings.filtersMode == .owned && activityMonitor.account == nil) {
             let message = settings.filtersMode == .owned ? "Loading your repositories…" : "Loading notifications…"
-            setStatus(title: "", tooltip: message, symbol: "bell")
+            setStatus(title: "", message: message, symbol: "bell")
             return
         }
-        let symbol = summary.count == 0 ? "bell" : summary.favoriteCount > 0 ? "bell.badge.fill" : "bell.fill"
-        var tooltip = summary.tooltip
-        if let statusError { tooltip += "\nCould not load GitHub notifications: \(statusError.localizedDescription)" }
-        setStatus(title: summary.count == 0 ? "" : summary.title, tooltip: tooltip, symbol: symbol)
+        let hasUnread = summary.count > 0
+        let symbol = hasUnread ? (summary.favoriteCount > 0 ? "bell.badge.fill" : "bell.fill") : "bell"
+        var message = summary.tooltip
+        if let statusError { message += "\nCould not load GitHub notifications: \(statusError.localizedDescription)" }
+        // AppKit can leave the idle tooltip onscreen after the pointer has moved away.
+        setStatus(title: hasUnread ? summary.title : "", message: message, symbol: symbol, showTooltip: hasUnread)
     }
 
     private func showError(_ error: any Error) {
