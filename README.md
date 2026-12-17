@@ -106,7 +106,13 @@ Local builds use ad-hoc signing unless you configure a signing identity. `make s
 
 Certificate-signed builds use a credential helper so UI rebuilds can reuse Keychain access. If the helper or its compiler changes, you may need to save the token again. Run `make test-signing` to check the signing identity and `make test-credentials` to test the helper with a disposable Keychain item.
 
-For distribution, sign with Developer ID and notarize the result with Apple. The release workflow publishes an ad-hoc signed Apple Silicon DMG and Windows and Linux archives. Gatekeeper may block the unnotarized DMG.
+The [release workflow](.github/workflows/release.yml) signs the Apple Silicon credential helper, app and DMG with Developer ID. The Mac submits the DMG and exits. Ubuntu checks Apple's status every 30 seconds for up to one hour, verifying the submitted SHA-256 and tickets for both executables. For a release push, a fresh Mac staples and validates the image, checks the app and helper online, then computes the final checksum. The release also includes the legacy Windows and Linux archives. On timeout, re-run failed jobs to resume the same submission.
+
+Restrict `macos-signing` to `v*` tags. Configure `APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD` and `APPLE_API_KEY_P8_BASE64` as secrets, and `APPLE_SIGNING_IDENTITY` (full common name), `APPLE_TEAM_ID`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID` as environment variables.
+
+To rehearse, create a tag such as `v1.2.3-rehearsal` on a reviewed commit containing this workflow once it is on `master`. This suffix excludes the tag from publishing pushes. Run `gh workflow run release.yml --ref v1.2.3-rehearsal` to sign temporary copies and authenticate with `notarytool history` without submitting software. Add `-f notarize=true` to send the DMG to Apple and check its tickets. Neither manual mode uploads artifacts, staples, publishes or deploys. Run `bash scripts/test-macos-signing.sh` for offline tests with simulated Apple tools.
+
+For a locally signed DMG without automatic notarization:
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make version=1.2.3 dmg

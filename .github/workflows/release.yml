@@ -2,32 +2,126 @@ name: Release
 
 on:
   push:
-    tags: ['v*.*.*']
+    tags: ['v*.*.*', '!v*-rehearsal']
+  workflow_dispatch:
+    inputs:
+      notarize:
+        description: Rehearsal only. Submit the DMG to Apple instead of just signing and authenticating
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   macos:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: macos-15
+    timeout-minutes: 25
+    environment:
+      name: macos-signing
+      deployment: false
+    outputs:
+      submission_id: ${{ steps.sign.outputs.submission_id }}
+      archive_sha256: ${{ steps.sign.outputs.archive_sha256 }}
+      code_hashes: ${{ steps.sign.outputs.code_hashes }}
     steps:
+      - name: Validate release ref
+        run: |
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Run Release from a version tag" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Select Xcode 16.4 with Swift 6
         run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
       - name: Test
         run: make test
-      - name: Build DMG
+      - name: Build app and credential helper before loading signing credentials
         env:
-          TAG: ${{ github.ref_name }}
-        run: make version="${TAG#v}" arch=arm64 dmg
+          CODESIGN_IDENTITY: '-'
+        run: make version="${GITHUB_REF_NAME#v}" arch=arm64 app
+      - name: Sign helper, app and DMG and verify with Apple
+        id: sign
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          MODE: ${{ (github.event_name == 'push' || inputs.notarize) && 'submit' || 'check' }}
+        run: bash scripts/sign-macos.sh "$MODE" "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: signed-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 1
+
+  notary:
+    needs: macos
+    if: github.event_name == 'push' || inputs.notarize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    environment:
+      name: macos-signing
+      deployment: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for acceptance and verify both tickets
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          SUBMISSION_ID: ${{ needs.macos.outputs.submission_id }}
+          SUBMISSION_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          CODE_HASHES: ${{ needs.macos.outputs.code_hashes }}
+        run: node scripts/wait-notary.mjs
+
+  staple:
+    needs: [macos, notary]
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.staple.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-dmg
+          path: dist
+      - name: Staple and verify the submitted disk image
+        id: staple
+        env:
+          SUBMISSION_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+        run: bash scripts/staple-macos.sh
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos
+          if-no-files-found: error
           path: |
             dist/*.dmg
-            dist/*.sha256
+            dist/*.dmg.sha256
 
   legacy:
+    if: github.event_name == 'push' && !endsWith(github.ref_name, '-rehearsal')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -56,17 +150,29 @@ jobs:
           path: legacy/dist
 
   publish:
-    needs: [macos, legacy]
+    needs: [staple, legacy]
+    if: github.event_name == 'push' && !endsWith(github.ref_name, '-rehearsal')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
+      - name: Verify the stapled image and legacy archives
+        working-directory: dist
+        env:
+          SIGNED_SHA256: ${{ needs.staple.outputs.sha256 }}
+        run: |
+          image="github-notify_${GITHUB_REF_NAME#v}_macos_arm64.dmg"
+          [[ "$SIGNED_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$SIGNED_SHA256" "$image" | sha256sum -c -
+          sha256sum -c "$image.sha256" legacy.sha256
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --generate-notes --title "$TAG" --notes "Native Apple Silicon build for macOS 13 or later. Windows and Linux use the legacy Go app. The macOS build is ad-hoc signed, not Developer ID signed or notarized."
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG" --notes "Developer ID signed and notarized Apple Silicon build for macOS 13 or later. Windows and Linux use the legacy Go app."
